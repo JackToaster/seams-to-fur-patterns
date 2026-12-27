@@ -1,0 +1,27 @@
+[project]
+name = "bodyscan"
+version = "0.1.0"
+description = "Local RGB-D body scanning: Orbbec capture, background-tracked SLAM, Anny template fitting, garment measurements."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "anny",
+    "numpy",
+    "open3d>=0.19",
+    "opencv-python",
+    "openexr",
+    "pyorbbecsdk2",
+    "scipy",
+    "torch==2.14.*",
+    "torchvision==0.29.*",  # must match torch; install both from the CPU index
+    "trimesh",
+]
+
+[project.scripts]
+bodyscan = "bodyscan.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["bodyscan*"]

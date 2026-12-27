@@ -1,0 +1,6 @@
+.venv/
+data/
+out/
+*.egg-info/
+Log/
+scans/
