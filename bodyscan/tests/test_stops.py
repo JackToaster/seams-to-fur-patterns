@@ -90,3 +90,35 @@ def test_outline_is_subpixel_despite_a_wrong_mask():
         d = p - [100.3, 99.6]
         assert len(p) > 200 and np.abs(np.linalg.norm(d, axis=1) - 50.4).max() < 0.35
         assert (np.sum(d * n, 1) / np.linalg.norm(d, axis=1) > 0.95).all()
+
+
+def test_closeup_outline_is_used_below_the_camera():
+    """Close-ups have no floor: heights are relative to the camera, so the
+    whole head can be at negative z and must still be matched."""
+    import open3d as o3d
+    import open3d.core as o3c
+    import torch
+
+    from bodyscan.body import Body
+    from bodyscan.fit import Fitter
+    from bodyscan.points import FramePoints
+    from bodyscan.stops import outline
+    from bodyscan.synth.subject import look_at
+
+    body = Body()
+    rest = body.rest(torch.full((len(body.phenotype_labels),), 0.5), torch.zeros(len(body.local_labels)))
+    v = rest["rest_vertices"][0].numpy().astype(np.float32)
+    v[:, 2] -= v[:, 2].max() + 0.05  # crown 5 cm below the camera
+    cam = look_at(np.array([0, -0.7, 0.0]), np.array([0, 0, -0.15]))
+    intr = Intrinsics(400, 640, 305.7, 305.7, 199.5, 319.5)
+    sc = o3d.t.geometry.RaycastingScene()
+    sc.add_triangles(o3c.Tensor(v), o3c.Tensor(body.faces_np.astype(np.uint32)))
+    K = intr.K + np.array([[0, 0, 0.5], [0, 0, 0.5], [0, 0, 0]])
+    hit = np.isfinite(sc.cast_rays(sc.create_rays_pinhole(o3c.Tensor(K), o3c.Tensor(np.linalg.inv(cam)), 400, 640))["t_hit"].numpy())
+    img = np.where(hit[..., None], 200, 20).astype(np.uint8).repeat(3, -1)
+    ol, on = outline(hit, img, np.full_like(img, 20))
+    f = FramePoints(0, 0.0, cam, v[:500], np.zeros((500, 3), np.float32), ol, on, intr, head=True)
+    fit = Fitter(body, [f], stop_yaw=[0.0])
+    c = fit.corr = {0: fit._outline_corr(0, v, sc, 0.03)}
+    assert len(c[0]["oe"]) > 60
+    assert np.median(np.abs(fit._outline_residual(0, torch.tensor(v)).numpy())) < 0.001

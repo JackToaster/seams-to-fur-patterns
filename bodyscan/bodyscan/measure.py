@@ -186,7 +186,10 @@ def measure(V: np.ndarray, body: Body, bone_heads: np.ndarray) -> dict:
     head_c = b("head")
     eye_z = 0.5 * (b("eye.L")[2] + b("eye.R")[2])
     head_fn = lambda z: section(full, np.array([head_c[0], head_c[1], z]), Z, select=np.array([head_c[0], head_c[1] - 0.02, z]))
-    lv["head"] = girth_scan("head", head_fn, lambda z: (np.array([head_c[0], head_c[1], z]), Z), eye_z + 0.005, eye_z + 0.06, 15, "max")
+    # just above the eyebrows, where a tape goes. (The largest girth is no use:
+    # on a tilted head it keeps growing up the forehead.)
+    lv["head"] = eye_z + 0.035
+    girth("head", head_fn(lv["head"]), np.array([head_c[0], head_c[1], lv["head"]]), Z)
 
     for s, side in (("L", "left"), ("R", "right")):
         hipj, knee, ankle, foot = b(f"upperleg02.{s}"), b(f"lowerleg01.{s}"), b(f"lowerleg02.{s}"), b(f"foot.{s}")

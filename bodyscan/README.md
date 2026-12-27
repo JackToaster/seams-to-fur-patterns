@@ -74,6 +74,20 @@ depth, `s` saves a snapshot.
 Clothing and arm pose are as for the orbit below. Shorts add to the hip girth. The angles don't have
 to be exact, and small pose changes between stops are fine.
 
+**Head and neck close-ups (optional).** The body scan sees the head from far away and misses the
+crown, so its neck girth in particular is unreliable. A close-up fixes that:
+
+```fish
+.venv/bin/bodyscan view --head                                        # same keys and tones
+.venv/bin/bodyscan reconstruct-stops scans/alex-<time> out/alex --head scans/head-<time>
+```
+
+Sit on a stool (a swivel stool is ideal) 60-70 cm from the camera, camera level with the chin,
+head and shoulder tops in view. Look straight ahead and turn the whole body, not just the head.
+Repeat `--head` to use several passes; a second one from above, tilted down, covers the crown. The
+accelerometer gives the vertical, so the floor needn't be visible. Close-ups refine only the head
+and neck shape, after the body fit; torso and limbs stay as they were.
+
 **How it works** (`stops.py`, `fit.py`):
 
 * Each pause (and the empty room) is fused into one depth image by per-pixel median. The floor
@@ -91,7 +105,10 @@ to be exact, and small pose changes between stops are fine.
 noise, shortened fits) the mean girth error is 0.8 cm, against 1.5 cm without the outline. An
 outline 2 mm too wide makes chest, waist and hip about 1 cm larger. On one real person checked
 with a tape the mean girth error was about 1 cm, mostly reading large. The hip was the worst at
-about 3 cm, measured over shorts. Repeatability hasn't been measured yet.
+3-4 cm, measured over shorts. Across three scans of that person the taped girths varied by 0.7 cm on
+average. Waist height and nape-to-waist aren't repeatable yet (4-5 cm), because the narrowest point
+of the torso is poorly defined. With two close-up passes the neck came within about 1 cm of the
+tape, where body scans alone were 2-9 cm small.
 
 ## Hand-held orbit
 

@@ -29,7 +29,8 @@ def main(argv=None):
     v.add_argument("--rotate", type=int, default=90, choices=(0, 90, 180, 270), help="display rotation, degrees CCW")
     v.add_argument("--preset", default="High Accuracy", help="depth preset ('' keeps the current one)")
     v.add_argument("--snapshots", type=Path, default=Path("scans/framing"))
-    v.add_argument("--name", default="scan", help="scans are saved as scans/<name>-<time>")
+    v.add_argument("--head", action="store_true", help="record a close-up of head and neck")
+    v.add_argument("--name", help="scans are saved as scans/<name>-<time> (default: scan, or head)")
     v.add_argument("--stops", type=int, default=8, help="orientations per full turn")
     v.add_argument("--lead", type=float, default=10.0, help="seconds to get into place")
     v.add_argument("--hold", type=float, default=2.0)
@@ -58,6 +59,8 @@ def main(argv=None):
     rs = sub.add_parser("reconstruct-stops", help="fixed-camera scan from `view` -> fitted body mesh + measurements")
     rs.add_argument("seq", type=Path)
     rs.add_argument("out", type=Path)
+    rs.add_argument("--head", type=Path, action="append", default=[], metavar="SEQ",
+                    help="close-up scan from `view --head` of the same person; may be repeated")
 
     ch = sub.add_parser("chart", help="printable measurement chart (PDF/PNG) of a reconstruction, to check with a tape")
     ch.add_argument("out", type=Path, help="reconstruction folder containing fit.npz")
@@ -74,12 +77,12 @@ def main(argv=None):
     if a.cmd == "view":
         from .view import view
 
-        view(rotate=a.rotate, preset=a.preset or None, snapshots=a.snapshots, seconds=a.seconds, name=a.name,
+        view(rotate=a.rotate, preset=a.preset or None, snapshots=a.snapshots, seconds=a.seconds, name=a.name, head=a.head,
              stops=a.stops, lead=a.lead, hold=a.hold, turn=a.turn)
     if a.cmd == "reconstruct-stops":
         from .stops import reconstruct_stops
 
-        reconstruct_stops(a.seq, a.out)
+        reconstruct_stops(a.seq, a.out, heads=a.head)
     if a.cmd == "capture":
         from .capture import record
 

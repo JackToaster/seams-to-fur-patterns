@@ -82,7 +82,7 @@ class Fitter:
         for f in frames:
             if len(f.pts) > self.cfg.max_points_per_frame:
                 sel = rng.choice(len(f.pts), self.cfg.max_points_per_frame, replace=False)
-                f = FramePoints(f.index, f.t, f.cam, f.pts[sel], f.nrm[sel], f.outline, f.outline_n, f.intr)
+                f = FramePoints(f.index, f.t, f.cam, f.pts[sel], f.nrm[sel], f.outline, f.outline_n, f.intr, f.head)
             self.frames.append(f)
         K = len(self.frames)
         nb = len(POSE_BONES)
@@ -108,6 +108,8 @@ class Fitter:
         w = body.model.vertex_bone_weights.numpy()
         dom = np.array(body.bone_labels)[idx[np.arange(len(idx)), w.argmax(1)]]
         self.offset_mask = torch.tensor([not l.startswith(_NO_OFFSET_PREFIXES) for l in dom], dtype=torch.float32)
+        self.head_mask = torch.tensor([l.startswith(("neck", "head", "jaw", "eye", "tongue")) for l in dom])
+        self.floor_frames = torch.ones(K, dtype=torch.bool)
         self.faces = body.faces
         self.corr = None
         # the two faces on each side of every edge, for finding the outline
@@ -218,7 +220,9 @@ class Fitter:
         n = n - np.sum(n * d, 1, keepdims=True) / np.sum(d * d, 1, keepdims=True) * d
         n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-12
         ray = np.c_[np.repeat(c[None], len(x), 0), x + 0.004 * n - c].astype(np.float32)
-        out = ~np.isfinite(sc.cast_rays(o3c.Tensor(ray))["t_hit"].numpy()) & (x[:, 2] > 0.10)  # feet: shadows, floor
+        out = ~np.isfinite(sc.cast_rays(o3c.Tensor(ray))["t_hit"].numpy())
+        if not fr.head:  # (a close-up's heights are relative to the camera)
+            out &= x[:, 2] > 0.10  # feet: shadows, floor
         e, x, n = e[out], x[out], n[out]
         p = (x - c) @ R
         uv = p[:, :2] / p[:, 2:] * [K.fx, K.fy] + [K.cx, K.cy]
@@ -289,7 +293,7 @@ class Fitter:
             reg = reg + cfg.w_view_depth * (along ** 2).mean()
         if cfg.w_floor:
             for sole in self.soles:
-                z = V[:, sole, 2]
+                z = V[self.floor_frames[ids]][:, sole, 2]
                 reg = reg + cfg.w_floor * ((z.min(1).values ** 2).mean() + (torch.relu(-z) ** 2).mean())
         db = self.d_bones[ids]
         dr = torch.cat([self.d_root_rot[ids], self.d_root_t[ids] * 5], 1)
@@ -385,24 +389,32 @@ class Fitter:
         return [float(np.median(self._stop_scene(v).compute_distance(o3c.Tensor(f.pts)).numpy()))
                 for v, f in zip(V, self.frames)]
 
-    def relocate_stops(self, yaw_offsets_deg=(-60, -40, -20, 0, 20, 40, 60), iters=12):
+    def relocate_stops(self, yaw_offsets_deg=(-60, -40, -20, 0, 20, 40, 60), iters=12, frames=None):
         """Search each stop's yaw and floor position on its own. The joint
         gradient steps only refine: a stop that starts 20 cm or 30 degrees off
         can settle on the wrong side of the body and stay there."""
+        ids = list(range(len(self.frames))) if frames is None else frames
         with torch.no_grad():
-            V = self.posed().numpy().astype(np.float64)
+            V = dict(zip(ids, self.posed(ids).numpy().astype(np.float64)))
         rot = lambda a: np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1.0]])
         F = self.body.faces_np
-        for k, f in enumerate(self.frames):
+        for k in ids:
+            f = self.frames[k]
+            dims = 3 if f.head else 2  # a close-up doesn't know its height either
+            region = self.head_mask.numpy() if f.head else np.ones(self.body.n_verts, bool)
             p, n = f.pts[::3].astype(np.float64), f.nrm[::3]
             best = None
             for off in yaw_offsets_deg:
                 a, R = np.radians(off), rot(np.radians(off))
-                c = V[k].mean(0)
+                c = V[k][region].mean(0)
                 v = (V[k] - c) @ R.T + c
                 # line up sideways on the centre of the scan, in depth on its near side
-                q = v[(v - c) @ (c - f.cam[:3, 3]) < 0]
-                v[:, :2] += np.median(p[:, :2], 0) - np.median(q[:, :2], 0)
+                if f.head:
+                    v[:, 2] += p[:, 2].max() - v[:, 2].max()
+                    c = v[region].mean(0)
+                ref = p[p[:, 2] > p[:, 2].max() - 0.25] if f.head else p
+                q = v[region & ((v - c)[:, :2] @ (c - f.cam[:3, 3])[:2] < 0)]
+                v[:, :2] += np.median(ref[:, :2], 0) - np.median(q[:, :2], 0)
                 for it in range(iters + 1):
                     ans = self._stop_scene(v).compute_closest_points(o3c.Tensor(p.astype(np.float32)))
                     x, tri = ans["points"].numpy().astype(np.float64), ans["primitive_ids"].numpy().astype(np.int64)
@@ -418,7 +430,7 @@ class Fitter:
                     A, B = (x - mx)[:, :2], (p - mp)[:, :2]
                     da = np.arctan2(w @ (A[:, 0] * B[:, 1] - A[:, 1] * B[:, 0]), w @ (A * B).sum(1))
                     v = (v - mx) @ rot(da).T + mx
-                    v[:, :2] += (mp - mx)[:2]
+                    v[:, :dims] += (mp - mx)[:dims]
                     a += da
                 if best is None or score < best[0]:
                     best = (score, a, v)
@@ -426,8 +438,41 @@ class Fitter:
             with torch.no_grad():
                 self.d_stop_yaw[k] += float(a)
                 now = self.posed([k])[0].numpy()
-                self.stop_t[k, :2] += torch.tensor((v - now).mean(0)[:2], dtype=torch.float32)
+                self.stop_t[k, :dims] += torch.tensor((v - now).mean(0)[:dims], dtype=torch.float32)
             self.log(f"  stop {k}: turned {np.degrees(a):+.0f} deg, score {1000 * score:.0f} mm")
+
+    def refine_head(self, frames: list[FramePoints], stop_yaw, iters=(80, 150)):
+        """After ``fit``: add close-ups of head and neck, and refine only the head
+        and neck shape on them. Torso, limbs and the body frames' poses stay as
+        fitted."""
+        n0, n = len(self.frames), len(frames)
+        extra = Fitter(self.body, frames, self.cfg, log=self.log, stop_yaw=stop_yaw)
+        for a in ("frames", "P", "N", "cam_c", "_outline_tree"):
+            setattr(self, a, getattr(self, a) + getattr(extra, a))
+        self.view_dir = torch.cat([self.view_dir, extra.view_dir])
+        self.stop_yaw0 = torch.cat([self.stop_yaw0, extra.stop_yaw0])
+        self.floor_frames = torch.cat([self.floor_frames, torch.tensor([not f.head for f in frames])])
+        for a in ("d_root_rot", "d_root_t", "d_bones", "d_stop_yaw", "stop_t"):
+            old = getattr(self, a).detach()
+            setattr(self, a, torch.cat([old, torch.zeros(n, *old.shape[1:])]).requires_grad_())
+        new = list(range(n0, n0 + n))
+        self.relocate_stops((-30, 0, 30), iters=8, frames=new)
+
+        # what may change, as gradient masks
+        local = torch.tensor([float(l.startswith(("head", "neck", "measure-neck"))) for l in self.body.local_labels])
+        is_new = (torch.arange(n0 + n) >= n0).float()
+        # legs and forearms are out of view in a close-up
+        seen = torch.tensor([float(not b.startswith(("upperleg", "lowerleg", "foot", "pelvis", "lowerarm", "wrist"))) for b in POSE_BONES])
+        bone = is_new[:, None] * seen[None]
+        masks = [(self.local_raw, local), (self.offsets, self.head_mask.float()), (self.d_bones, bone[..., None]),
+                 (self.d_root_rot, is_new[:, None]), (self.d_stop_yaw, is_new), (self.stop_t, is_new[:, None])]
+        hooks = [p.register_hook(lambda g, m=m: g * m) for p, m in masks]
+        for it, sigma, max_d, lr, label in ((iters[0], 0.012, 0.05, 1.0, "H head"), (iters[1], 0.005, 0.02, 0.5, "H detail")):
+            self._run([dict(params=[self.local_raw], lr=0.02 * lr), dict(params=[self.offsets], lr=0.0005),
+                       dict(params=[self.d_bones, self.d_root_rot, self.d_stop_yaw], lr=0.005 * lr),
+                       dict(params=[self.stop_t], lr=0.002 * lr)], it, sigma, max_d, frames=new, label=label)
+        for h in hooks:
+            h.remove()
 
     def fit(self, center_xy=(0.0, 0.0)):
         cfg = self.cfg

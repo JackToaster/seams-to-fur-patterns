@@ -10,6 +10,10 @@ your LEFT to the next stop. Everything lands in one ``seq.Sequence`` that
 
 Keys: r rotate 90 deg | m colour/blend/depth | s snapshot
       b record empty room | space scan / abort | q or esc quit
+
+With ``head`` the same recording is marked as a close-up of head and neck, for
+``bodyscan reconstruct-stops BODY OUT --head CLOSEUP``. The floor needn't be in
+view: the accelerometer gives the vertical.
 """
 
 from __future__ import annotations
@@ -68,6 +72,32 @@ class Camera:
         D = np.array([d.k1, d.k2, d.p1, d.p2, d.k3, d.k4, d.k5, d.k6])
         self._map = cv2.initUndistortRectifyMap(K, D, None, K, (W, H), cv2.CV_32FC1)
         self.intrinsics = Intrinsics(W, H, float(i.fx), float(i.fy), float(i.cx), float(i.cy))
+        self._accel: list = []
+        self._imu = None
+        try:
+            c = ob.Config()
+            c.enable_accel_stream()
+            self._imu = ob.Pipeline(self.dev)
+            self._imu.start(c)
+        except Exception as e:
+            self._imu = None
+            log(f"no accelerometer ({e})")
+
+    def up(self) -> list[float] | None:
+        """Unit vector against gravity in the camera frame (camera at rest).
+        The IMU axes are parallel to the colour camera's to within 0.3 deg."""
+        if self._imu is None:
+            return None
+        for _ in range(50):
+            fs = self._imu.wait_for_frames(20)
+            f = fs.get_frame(_ob().OBFrameType.ACCEL_FRAME) if fs is not None else None
+            if f is not None:
+                a = f.as_accel_frame()
+                self._accel = [*self._accel[-49:], (a.get_x(), a.get_y(), a.get_z())]
+        if not self._accel:
+            return None
+        g = np.mean(self._accel, 0)
+        return (g / np.linalg.norm(g)).tolist()
 
     def read(self, timeout_ms=1000) -> Frame | None:
         fs = self.pipe.wait_for_frames(timeout_ms)
@@ -92,6 +122,8 @@ class Camera:
                      cv2.remap(d, *self._map, cv2.INTER_NEAREST), df.get_timestamp_us() * 1e-6)
 
     def close(self):
+        if self._imu is not None:
+            self._imu.stop()
         self.pipe.stop()
 
 
@@ -164,14 +196,15 @@ class Recording:
         return phase == "done", msg
 
 
-def save_stops(out: Path, intr: Intrinsics, empty: list[Frame], stops: list[list[Frame]], rot: int, **meta) -> Path:
+def save_stops(out: Path, intr: Intrinsics, empty: list[Frame], stops: list[list[Frame]], rot: int,
+               head: bool = False, up=None, **meta) -> Path:
     w = SequenceWriter(out, intr, 1000.0, source="orbbec")
     ids = []
     for group in [empty, *stops]:
         ids.append([w.add(f.rgb, depth_raw=f.depth_mm, t=f.t - empty[0].t) for f in group])
     K = len(stops)
     w.extra.update(meta, rotate_deg=rot * 90,
-                   stops=dict(empty=ids[0], frames=ids[1:], yaw_deg=[360.0 * k / K for k in range(K)], down=DOWN[rot]))
+                   stops=dict(head=head, up=up, empty=ids[0], frames=ids[1:], yaw_deg=[360.0 * k / K for k in range(K)], down=DOWN[rot]))
     w.close()
     return Path(out)
 
@@ -188,10 +221,12 @@ def framing_stats(depth_mm: np.ndarray, intr: Intrinsics, portrait: bool) -> dic
     return dict(distance=z, tall=tall, wide=wide, valid=float(ok.mean()))
 
 
-def render(f: Frame, intr: Intrinsics, rot: int, mode: str, note: str = "", max_h: int = 1000) -> np.ndarray:
+def render(f: Frame, intr: Intrinsics, rot: int, mode: str, note: str = "", max_h: int = 1000,
+           near_far=(500, 3000)) -> np.ndarray:
     bgr = cv2.cvtColor(f.rgb, cv2.COLOR_RGB2BGR)
-    # 0.5-3 m, near = red, so a person separates clearly from the wall
-    x = np.clip((3000 - f.depth_mm.astype(np.float32)) / 2500 * 255, 0, 255).astype(np.uint8)
+    # near = red, so a person separates clearly from the wall
+    near, far = near_far
+    x = np.clip((far - f.depth_mm.astype(np.float32)) / (far - near) * 255, 0, 255).astype(np.uint8)
     dv = cv2.applyColorMap(x, cv2.COLORMAP_TURBO)
     dv[f.depth_mm == 0] = 0
     vis = {"colour": bgr, "depth": dv}.get(mode)
@@ -215,8 +250,9 @@ def render(f: Frame, intr: Intrinsics, rot: int, mode: str, note: str = "", max_
 
 
 def view(rotate: int = 90, preset: str | None = "High Accuracy", snapshots: Path = Path("scans/framing"),
-         seconds: float = 0.0, scans: Path = Path("scans"), name: str = "scan", stops: int = 8, lead: float = 10.0,
+         seconds: float = 0.0, scans: Path = Path("scans"), name: str | None = None, head: bool = False, stops: int = 8, lead: float = 10.0,
          hold: float = 2.0, turn: float = 6.0, log=print, cam=None) -> None:
+    name = name or ("head" if head else "scan")
     cam = cam or Camera(preset=preset, log=log)
     intr = cam.intrinsics
     log(f"streaming {intr.width}x{intr.height}, fx {intr.fx:.1f} fy {intr.fy:.1f}")
@@ -229,6 +265,7 @@ def view(rotate: int = 90, preset: str | None = "High Accuracy", snapshots: Path
     empty_rot = rot
     rec: Recording | None = None
     rec_empty = False
+    up = None
     saved: queue.Queue = queue.Queue()
     savers: list[threading.Thread] = []
 
@@ -249,11 +286,12 @@ def view(rotate: int = 90, preset: str | None = "High Accuracy", snapshots: Path
                     if min(counts) < 10:
                         note = f"too few frames {counts}; try again"
                     elif rec_empty:
+                        up = cam.up()
                         empty, empty_rot, note = rec.frames[0], rot, "empty room recorded; space starts the scan"
                     else:
                         out = Path(scans) / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
                         th = threading.Thread(target=save, args=(out, intr, empty, rec.frames, rot),
-                                              kwargs=dict(preset=cam.preset))
+                                              kwargs=dict(preset=cam.preset, head=head, up=up))
                         th.start()
                         savers.append(th)
                         note = f"saving {out} ..."
@@ -264,7 +302,8 @@ def view(rotate: int = 90, preset: str | None = "High Accuracy", snapshots: Path
                 log(note)
             if f is not None:
                 n += 1
-                cv2.imshow(win, render(f, intr, rot, MODES[mode], note))
+                cv2.imshow(win, render(f, intr, rot, MODES[mode], note,
+                                       near_far=(350, 1500) if head else (500, 3000)))
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
                 break

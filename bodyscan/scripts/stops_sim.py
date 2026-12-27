@@ -83,43 +83,69 @@ if "e2e" in o:
 cam = look_at(np.array([0, -g("dist", 1.3), 1.0]), np.array([0, 0, 0.95]))
 W, H, fx = 400, 640, 611.4 / 2
 Km = np.array([[fx, 0, W / 2], [0, fx, H / 2], [0, 0, 1]])
-frames = []
-for k in range(K):
-    sc = o3d.t.geometry.RaycastingScene()
-    sc.add_triangles(o3c.Tensor(V[k].astype(np.float32)), o3c.Tensor(body.faces_np.astype(np.uint32)))
-    rays = sc.create_rays_pinhole(o3c.Tensor(Km), o3c.Tensor(np.linalg.inv(cam)), W, H)
-    a = sc.cast_rays(rays)
-    th, r, n = a["t_hit"].numpy(), rays.numpy(), a["primitive_normals"].numpy()
-    v_, u_ = np.mgrid[0:H, 0:W]
-    wob = sum(np.sin(2 * np.pi * (u_ * rng.normal() + v_ * rng.normal()) / 250 + rng.uniform(0, 6.3)) for _ in range(4)) / 1.4
-    ok = np.isfinite(th)
-    d, org, n = r[..., 3:][ok], r[..., :3][ok], n[ok]
-    n[np.sum(n * d, 1) > 0] *= -1
-    # stereo disparity noise; a stop averages ~30 frames, but not perfectly
-    z = th[ok]
-    tt = z + z * z / (fx * 2 * 0.095) * g("sigma_d", 0.1) * rng.standard_normal(len(z)) + g("bias", 0) * wob[ok]
-    keep = -np.sum(n * d, 1) / np.linalg.norm(d, axis=1) > np.cos(np.radians(72))
-    p, n = (org + d * tt[:, None])[keep], n[keep]
-    i = np.unique(np.floor(p / 0.006).astype(int), axis=0, return_index=True)[1]
-    # a sharp outline, optionally misplaced by outline_px (+ = outwards) and shifted sideways by outline_dx
-    from bodyscan.seq import Intrinsics
-    from bodyscan.stops import outline
-    img = np.where(np.isfinite(th)[..., None], 200, 20).astype(np.uint8).repeat(3, -1)
-    ol, on = outline(np.isfinite(th), img, np.full_like(img, 20))
-    ol = ol + g("outline_px", 0) * on + np.array([g("outline_dx", 0), 0]) + rng.normal(0, 0.3, ol.shape)
-    frames.append(FramePoints(k, float(k), cam, p[i].astype(np.float32), n[i].astype(np.float32),
-                              ol.astype(np.float32), on, Intrinsics(W, H, fx, fx, W / 2 - 0.5, H / 2 - 0.5)))
+def observe(V, cam, zmin=-1.0, voxel=0.006, head=False):
+    frames = []
+    for k in range(len(V)):
+        sc = o3d.t.geometry.RaycastingScene()
+        sc.add_triangles(o3c.Tensor(V[k].astype(np.float32)), o3c.Tensor(body.faces_np.astype(np.uint32)))
+        rays = sc.create_rays_pinhole(o3c.Tensor(Km), o3c.Tensor(np.linalg.inv(cam)), W, H)
+        a = sc.cast_rays(rays)
+        th, r, n = a["t_hit"].numpy(), rays.numpy(), a["primitive_normals"].numpy()
+        v_, u_ = np.mgrid[0:H, 0:W]
+        wob = sum(np.sin(2 * np.pi * (u_ * rng.normal() + v_ * rng.normal()) / 250 + rng.uniform(0, 6.3)) for _ in range(4)) / 1.4
+        ok = np.isfinite(th)
+        d, org, n = r[..., 3:][ok], r[..., :3][ok], n[ok]
+        n[np.sum(n * d, 1) > 0] *= -1
+        # stereo disparity noise; a stop averages ~30 frames, but not perfectly
+        z = th[ok]
+        tt = z + z * z / (fx * 2 * 0.095) * g("sigma_d", 0.1) * rng.standard_normal(len(z)) + g("bias", 0) * wob[ok]
+        keep = (org + d * tt[:, None])[:, 2] > zmin
+        keep &= -np.sum(n * d, 1) / np.linalg.norm(d, axis=1) > np.cos(np.radians(72))
+        p, n = (org + d * tt[:, None])[keep], n[keep]
+        i = np.unique(np.floor(p / voxel).astype(int), axis=0, return_index=True)[1]
+        # a sharp outline, optionally misplaced by outline_px (+ = outwards) and shifted sideways by outline_dx
+        from bodyscan.seq import Intrinsics
+        from bodyscan.stops import outline
+        img = np.where(np.isfinite(th)[..., None], 200, 20).astype(np.uint8).repeat(3, -1)
+        ol, on = outline(np.isfinite(th), img, np.full_like(img, 20))
+        ol = ol + g("outline_px", 0) * on + np.array([g("outline_dx", 0), 0]) + rng.normal(0, 0.3, ol.shape)
+        frames.append(FramePoints(k, float(k), cam, p[i].astype(np.float32), n[i].astype(np.float32),
+                                  ol.astype(np.float32), on, Intrinsics(W, H, fx, fx, W / 2 - 0.5, H / 2 - 0.5), head))
+    return frames
+
+
+frames = observe(V, cam)
 
 s = g("scale", 1)
 cfg = FitConfig(w_outline=g("w_outline", FitConfig.w_outline), per_frame_torso=g("torso", 1) == 1, w_dpose=g("w_dpose", 1e-5), yaw_hypotheses=int(g("hyp", 1)),
                 iters=tuple(int(x * s) for x in (120, 200, 250, 300)))
 f = Fitter(body, frames, cfg, stop_yaw=nominal, log=print if "v" in o else (lambda *_: None))
 t0 = time.time(); f.fit(); el = time.time() - t0
+if g("heads", 0):  # level close-ups, then ones from above; camera height unknown to the fitter
+    print("body only:", {k: round(v - gt[k], 1) for k, v in measure(f.result()["canonical"], body, f.result()["bone_heads"])["cm"].items() if k in ("neck", "head", "stature")}, flush=True)
+    hb = bones.copy()
+    hb += np.radians(2) * rng.standard_normal(hb.shape) * (np.abs(bones).sum((0, 2)) > 0)[None, :, None]
+    with torch.no_grad():
+        H_, _ = body.posed(rest, torch.tensor(canon, dtype=torch.float32), body.pose_matrices(
+            rot, torch.tensor(t * 0.7, dtype=torch.float32), torch.tensor(hb, dtype=torch.float32)))
+    H_ = H_.numpy()
+    H_[..., 2] -= H_[..., 2].min(1, keepdims=True)
+    top = float(H_[..., 2].max())
+    hf = []
+    for dz, aim in ((-0.12, -0.15), (0.30, -0.10))[: int(g("heads", 0))]:
+        c = look_at(np.array([0, -0.65, top + dz]), np.array([0, 0, top + aim]))
+        new = observe(H_, c, zmin=top - 0.42, voxel=0.003, head=True)
+        for q in new:
+            q.pts, q.cam = q.pts - np.float32([0, 0, c[2, 3]]), c - np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, c[2, 3]], [0, 0, 0, 0]])
+        hf += new
+    t1 = time.time()
+    f.refine_head(hf, np.tile(nominal, int(g("heads", 0))))
+    print(f"head stage {time.time() - t1:.0f}s, residuals mm", np.round(1000 * np.array(f.stop_residuals()[K:]), 1))
 res = f.result()
 m = measure(res["canonical"], body, res["bone_heads"])["cm"]
 e = {k: m[k] - gt[k] for k in gt}
 girths = [k for k in e if not k.startswith(("stature", "inseam", "waist_h", "nape", "arm_l", "shoulder"))]
-yerr = np.degrees((res["stop_yaw"] - res["stop_yaw"][0]) - (yaw - yaw[0]))
+yerr = np.degrees((res["stop_yaw"][:K] - res["stop_yaw"][0]) - (yaw - yaw[0]))
 print(f"seed {seed} stops {K} {' '.join(sys.argv[3:])} | girth {np.mean([abs(e[k]) for k in girths]):.2f} | "
-      + " ".join(f"{k} {e[k]:+.1f}" for k in ("bust", "waist", "hip", "neck", "thigh_left", "calf_left", "calf_right", "bicep_left", "bicep_right", "stature"))
+      + " ".join(f"{k} {e[k]:+.1f}" for k in ("bust", "waist", "hip", "neck", "thigh_left", "calf_left", "calf_right", "bicep_left", "bicep_right", "head", "stature"))
       + f" | yaw err {np.abs(yerr).max():.1f} deg | {el:.0f}s", flush=True)

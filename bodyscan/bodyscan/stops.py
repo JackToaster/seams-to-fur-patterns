@@ -167,6 +167,36 @@ def stop_points(depths: list[np.ndarray], empty: np.ndarray, intr: Intrinsics, c
     return frames, axis
 
 
+def head_points(depths: list[np.ndarray], empty: np.ndarray, intr: Intrinsics, cam: np.ndarray, colors=None,
+                empty_color=None, below_top: float = 0.42, max_range: float = 1.4, first_index: int = 100) -> list[FramePoints]:
+    """Fitting points of a close-up: head, neck and the top of the shoulders."""
+    masks = [foreground(z, empty) & (z < max_range) for z in depths]
+    frames = []
+    for k, (z, m) in enumerate(zip(depths, masks)):
+        p = point_map(z, intr)[m] @ cam[:3, :3].T + cam[:3, 3]
+        if len(p) < 2000:
+            raise RuntimeError(f"no head found in front of the empty room at stop {k}")
+        # the highest 5 mm layer with a real patch of points, not a stray pixel
+        h, e = np.histogram(p[:, 2], np.arange(p[:, 2].min(), p[:, 2].max() + 0.01, 0.005))
+        top = e[1 + np.nonzero(h > 30)[0].max()]
+        axis = np.median(p[p[:, 2] > top - 0.25][:, :2], 0)
+        axis = axis + 0.05 * (axis - cam[:2, 3]) / np.linalg.norm(axis - cam[:2, 3])
+        f = extract(z, intr, cam, m, axis, radius=0.32, z_floor=top - below_top, z_max=top + 0.02, max_range=max_range,
+                    max_incidence_deg=72, voxel=0.003, mask_dilate=1, index=first_index + k, t=float(k))
+        f.head = True
+        if colors is not None:
+            ol, on = outline(m, colors[k], empty_color)
+            # arms and lap are posed differently than in the body scan: keep only
+            # outline from the same height range, judged at the subject's distance
+            ray = np.c_[(ol - [intr.cx, intr.cy]) / [intr.fx, intr.fy], np.ones(len(ol))] @ cam[:3, :3].T
+            dist = np.linalg.norm(axis - cam[:2, 3])
+            z_ol = cam[2, 3] + ray[:, 2] * dist / np.maximum(np.linalg.norm(ray[:, :2], axis=1), 1e-6)
+            hi = z_ol > top - below_top + 0.05
+            f.outline, f.outline_n, f.intr = ol[hi], on[hi], intr
+        frames.append(f)
+    return frames
+
+
 def load_stops(seq: Sequence) -> tuple[list[np.ndarray], np.ndarray, dict]:
     info = seq.meta["stops"]
     fuse = lambda ids: fuse_depth(np.stack([seq.depth(i) for i in ids]))
@@ -182,7 +212,7 @@ def load_colors(seq: Sequence, max_frames: int = 9) -> tuple[list[np.ndarray], n
     return [med(ids) for ids in info["frames"]], med(info["empty"])
 
 
-def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print) -> dict:
+def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -> dict:
     from .body import Body
     from .fit import FitConfig, Fitter
     from .measure import measure
@@ -209,8 +239,31 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print) -> dict:
     body = Body()
     fitter = Fitter(body, frames, cfg or FitConfig(per_frame_torso=True), log=log, stop_yaw=np.radians(info["yaw_deg"]))
     fitter.fit(center_xy=tuple(axis))
+    body_mm = [round(1000 * x, 1) for x in fitter.stop_residuals()]
+    head_mm = []
+    if heads:
+        log("  refining head and neck from close-ups")
+        hf, hy = [], []
+        for h in heads:
+            hs = Sequence.load(h)
+            hi = hs.meta["stops"]
+            if not hi.get("head"):
+                raise RuntimeError(f"{h} is not a head close-up (record it with `bodyscan view --head`)")
+            up = np.array(hi["up"] or [-x for x in hi["down"]], float)
+            hd, he, _ = load_stops(hs)
+            hc, hec = load_colors(hs)
+            new = head_points(hd, he, hs.intrinsics, camera_pose(up / np.linalg.norm(up), 0.0), hc, hec,
+                              first_index=100 + len(hf))
+            log(f"  {h}: {len(new)} stops, {[len(f.pts) for f in new]} points")
+            hf += new
+            hy += list(np.radians(hi["yaw_deg"]))
+        fitter.refine_head(hf, hy)
+        head_mm = [round(1000 * x, 1) for x in fitter.stop_residuals()[len(frames):]]
+        log(f"  median scan-to-body distance per close-up stop (mm): {head_mm}")
+        if max(head_mm) > 4:
+            log("  WARNING: a close-up stop did not fit; don't trust head and neck")
     res = fitter.result()
-    fit_mm = [round(1000 * x, 1) for x in fitter.stop_residuals()]
+    fit_mm = body_mm
     log(f"  median scan-to-body distance per stop (mm): {fit_mm}")
     bad = [k for k, x in enumerate(fit_mm) if x > max(6.0, 2 * float(np.median(fit_mm)))]
     if bad:
@@ -222,7 +275,7 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print) -> dict:
     m, ma = (measure(res["stance"], body, res["stance_bone_heads"]), measure(res["canonical"], body, res["bone_heads"]))
     report = dict(measurements_cm=m["cm"], measurements_apose_cm=ma["cm"], levels_m=m["levels_m"],
                   phenotype=res["phenotype"], stop_yaw_deg=np.degrees(res["stop_yaw"]).round(1).tolist(),
-                  stop_fit_mm=fit_mm, bad_stops=bad,
+                  stop_fit_mm=fit_mm, bad_stops=bad, head_fit_mm=head_mm,
                   camera_height_m=d, seconds=round(time.time() - t0, 1), fit_config=asdict(fitter.cfg))
     np.savez_compressed(out / "fit.npz", **{k: v for k, v in res.items() if isinstance(v, np.ndarray)})
     (out / "measurements.json").write_text(json.dumps(report, indent=1))
