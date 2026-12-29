@@ -29,6 +29,7 @@ class FramePoints:
     outline_n: np.ndarray | None = None  # (M,2)
     intr: Intrinsics | None = None
     head: bool = False  # close-up of head and neck: feet unseen, camera height unknown
+    marks: dict | None = None  # close-ups: pixel positions of eyes, nose, ears (landmarks.NAMES)
 
 
 def point_map(depth: np.ndarray, intr: Intrinsics) -> np.ndarray:

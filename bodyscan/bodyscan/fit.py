@@ -55,6 +55,9 @@ class FitConfig:
     w_lap: float = 200.0
     w_off: float = 1.0
     w_local: float = 1e-6
+    w_marks: float = 0.3  # eyes, nose and ears found in close-up images
+    w_face: float = 5e-7
+    w_face_sym: float = 5e-6
     w_dpose: float = 1e-5
     w_dpose_smooth: float = 1e-5
     w_base_pose: float = 1e-7
@@ -89,6 +92,7 @@ class Fitter:
         z = lambda *s: torch.zeros(*s, requires_grad=True)
         self.phen_logit = z(len(body.phenotype_labels))
         self.local_raw = z(len(body.local_labels))
+        self.face_raw = z(len(body.face_labels))  # stays zero without close-ups
         self.offsets = z(body.n_verts)
         self.root_rot = z(3)
         self.root_t = z(3)
@@ -109,6 +113,8 @@ class Fitter:
         dom = np.array(body.bone_labels)[idx[np.arange(len(idx)), w.argmax(1)]]
         self.offset_mask = torch.tensor([not l.startswith(_NO_OFFSET_PREFIXES) for l in dom], dtype=torch.float32)
         self.head_mask = torch.tensor([l.startswith(("neck", "head", "jaw", "eye", "tongue")) for l in dom])
+        self.lap_weight = torch.ones(body.n_verts)
+        self.mark_sigma = 0.01
         self.floor_frames = torch.ones(K, dtype=torch.bool)
         self.faces = body.faces
         self.corr = None
@@ -135,7 +141,7 @@ class Fitter:
     def shape(self):
         phen = torch.sigmoid(self.phen_logit)
         local = torch.tanh(self.local_raw)
-        rest = self.body.rest(phen, local)
+        rest = self.body.rest(phen, local, torch.tanh(self.face_raw))
         rv = rest["rest_vertices"][0]
         n = self.body.vertex_normals(rv).detach()
         return rest, rv + (self.offsets * self.offset_mask)[:, None] * n
@@ -243,6 +249,14 @@ class Fitter:
         uv = p[:, :2] / p[:, 2:] * torch.tensor([K.fx, K.fy]) + torch.tensor([K.cx, K.cy])
         return ((uv - c["oq"]) * c["on"]).sum(1) * p[:, 2].detach() / K.fx
 
+    def _mark_residual(self, v: torch.Tensor, fr: FramePoints) -> torch.Tensor:
+        """Sideways distance in metres of eyes, nose and ears from where the image has them."""
+        K, cam, mv = fr.intr, torch.as_tensor(fr.cam, dtype=torch.float32), self.body.mark_verts()
+        p = (torch.stack([v[mv[n]].mean(0) for n in fr.marks]) - cam[:3, 3]) @ cam[:3, :3]
+        uv = p[:, :2] / p[:, 2:] * torch.tensor([K.fx, K.fy]) + torch.tensor([K.cx, K.cy])
+        q = torch.as_tensor(np.stack(list(fr.marks.values())), dtype=torch.float32)
+        return (uv - q).norm(dim=1) * p[:, 2].detach() / K.fx
+
     # ------------------------------------------------------------- loss
     def loss(self, sigma: float, frames=None, use_m2d=True):
         cfg = self.cfg
@@ -274,10 +288,17 @@ class Fitter:
                 rim = rim + _gm(self._outline_residual(k, V[j]), sigma).sum()
                 n_r += len(c["oe"])
         loss = d2m / max(n_d, 1) + cfg.w_m2d * m2d / max(n_m, 1) + cfg.w_outline * rim / max(n_r, 1)
+        marks = [(V[j], self.frames[k]) for j, k in enumerate(ids) if self.frames[k].marks]
+        if marks and cfg.w_marks:
+            r = torch.cat([self._mark_residual(v, f) for v, f in marks])
+            loss = loss + cfg.w_marks * _gm(r, self.mark_sigma).mean()
         off = self.offsets * self.offset_mask
-        lap = self.body.laplacian(off[:, None])
+        lap = self.body.laplacian(off[:, None]) * self.lap_weight[:, None]
+        face = torch.tanh(self.face_raw)
         reg = (cfg.w_lap * (lap ** 2).mean() + cfg.w_off * 1e-3 * (off ** 2).mean()
                + cfg.w_local * (torch.tanh(self.local_raw) ** 2).sum()
+               + cfg.w_face * (face ** 2).sum()
+               + cfg.w_face_sym * ((face[self.body.face_pairs[:, 0]] - face[self.body.face_pairs[:, 1]]) ** 2).sum()
                + cfg.w_base_pose * (self.bones ** 2).sum())
         if cfg.w_view_depth and self.cfg.per_frame_pose:
             # Per-frame motion along the camera ray trades off against body size
@@ -441,10 +462,10 @@ class Fitter:
                 self.stop_t[k, :dims] += torch.tensor((v - now).mean(0)[:dims], dtype=torch.float32)
             self.log(f"  stop {k}: turned {np.degrees(a):+.0f} deg, score {1000 * score:.0f} mm")
 
-    def refine_head(self, frames: list[FramePoints], stop_yaw, iters=(80, 150)):
+    def refine_head(self, frames: list[FramePoints], stop_yaw, iters=(60, 110, 130, 60)):
         """After ``fit``: add close-ups of head and neck, and refine only the head
-        and neck shape on them. Torso, limbs and the body frames' poses stay as
-        fitted."""
+        and neck shape on them, then the head's pose in the body frames. Torso,
+        limbs and where the body stood stay as fitted."""
         n0, n = len(self.frames), len(frames)
         extra = Fitter(self.body, frames, self.cfg, log=self.log, stop_yaw=stop_yaw)
         for a in ("frames", "P", "N", "cam_c", "_outline_tree"):
@@ -455,24 +476,69 @@ class Fitter:
         for a in ("d_root_rot", "d_root_t", "d_bones", "d_stop_yaw", "stop_t"):
             old = getattr(self, a).detach()
             setattr(self, a, torch.cat([old, torch.zeros(n, *old.shape[1:])]).requires_grad_())
-        new = list(range(n0, n0 + n))
+        old, new = list(range(n0)), list(range(n0, n0 + n))
+        neck = torch.tensor([b.startswith(("neck", "head")) for b in POSE_BONES])
+
+        # Surface offsets fitted from afar are mostly noise on the head: start over
+        # there, fading out down the neck.
+        m = self.body.model
+        is_head = torch.tensor([l.startswith(("head", "eye")) for l in self.body.bone_labels])
+        head_w = (m.vertex_bone_weights * is_head[m.vertex_bone_indices]).sum(1).float()
+        # The plain graph Laplacian hardly smooths where the mesh is fine, as on the
+        # face, so weight it by edge length there.
+        local = torch.tensor([float(l.startswith(("head", "neck", "measure-neck"))) for l in self.body.local_labels])
+        with torch.no_grad():
+            self.offsets *= 1 - head_w
+            # So are the head's shape and tilt: seen from afar, the smooth skull lets a
+            # head pitch forward and slide down by centimetres. Start neutral.
+            self.local_raw *= 1 - local
+            self.d_bones[n0:, neck] = -self.bones[neck]
+            v = self.shape()[1]
+            e = self.body.edges
+            ln = (v[e[:, 0]] - v[e[:, 1]]).norm(dim=1)
+            one = torch.ones(len(e))
+            tot = torch.zeros(len(v)).index_add(0, e[:, 0], ln).index_add(0, e[:, 1], ln)
+            cnt = torch.zeros(len(v)).index_add(0, e[:, 0], one).index_add(0, e[:, 1], one)
+            self.lap_weight = 1 + head_w * ((0.012 / (tot / cnt.clamp(min=1)).clamp(min=1e-3)) ** 2 - 1).clamp(0, 15)
         self.relocate_stops((-30, 0, 30), iters=8, frames=new)
 
-        # what may change, as gradient masks
-        local = torch.tensor([float(l.startswith(("head", "neck", "measure-neck"))) for l in self.body.local_labels])
+        def run(groups, masks, it, sigma, max_d, frames, label):
+            hooks = [p.register_hook(lambda g, m=m: g * m) for p, m in masks]
+            self._run(groups, it, sigma, max_d, frames=frames, label=label)
+            for h in hooks:
+                h.remove()
+
         is_new = (torch.arange(n0 + n) >= n0).float()
         # legs and forearms are out of view in a close-up
         seen = torch.tensor([float(not b.startswith(("upperleg", "lowerleg", "foot", "pelvis", "lowerarm", "wrist"))) for b in POSE_BONES])
-        bone = is_new[:, None] * seen[None]
-        masks = [(self.local_raw, local), (self.offsets, self.head_mask.float()), (self.d_bones, bone[..., None]),
+        masks = [(self.local_raw, local), (self.offsets, self.head_mask.float()),
+                 (self.d_bones, (is_new[:, None] * seen[None])[..., None]),
                  (self.d_root_rot, is_new[:, None]), (self.d_stop_yaw, is_new), (self.stop_t, is_new[:, None])]
-        hooks = [p.register_hook(lambda g, m=m: g * m) for p, m in masks]
-        for it, sigma, max_d, lr, label in ((iters[0], 0.012, 0.05, 1.0, "H head"), (iters[1], 0.005, 0.02, 0.5, "H detail")):
-            self._run([dict(params=[self.local_raw], lr=0.02 * lr), dict(params=[self.offsets], lr=0.0005),
-                       dict(params=[self.d_bones, self.d_root_rot, self.d_stop_yaw], lr=0.005 * lr),
-                       dict(params=[self.stop_t], lr=0.002 * lr)], it, sigma, max_d, frames=new, label=label)
-        for h in hooks:
-            h.remove()
+        pose = lambda lr: [dict(params=[self.d_bones, self.d_root_rot, self.d_stop_yaw], lr=0.005 * lr),
+                           dict(params=[self.stop_t], lr=0.002 * lr)]
+        # Eyes, nose and ears set the head's pose before any shape may adapt to a wrong
+        # one; they may be centimetres off at first, so don't treat that as outliers.
+        self.mark_sigma = 0.05
+        run(pose(2.0), masks[2:], iters[0], 0.020, 0.06, new, "H pose")
+        self.mark_sigma = 0.02
+        # face shape first, so that offsets only have to add what it can't express
+        run([dict(params=[self.local_raw, self.face_raw], lr=0.03), *pose(1.0)],
+            [x for x in masks if x[0] is not self.offsets], iters[1], 0.010, 0.04, new, "H shape")
+        self.mark_sigma = 0.01
+        run([dict(params=[self.local_raw, self.face_raw], lr=0.01), dict(params=[self.offsets], lr=0.0004), *pose(0.5)],
+            masks, iters[2], 0.005, 0.02, new, "H detail")
+
+        # The body frames chose their head pose with the wrong head. Redo it from the
+        # close-ups' typical pose, and make the mean stance the median body frame's.
+        with torch.no_grad():
+            typical = (self.bones[neck] + self.d_bones[n0:, neck]).median(0).values
+            self.d_bones[:n0, neck] = typical - self.bones[neck]
+        run([dict(params=[self.d_bones], lr=0.006)],
+            [(self.d_bones, ((1 - is_new)[:, None] * neck.float()[None])[..., None])], iters[3], 0.010, 0.04, old, "H stance")
+        with torch.no_grad():
+            total = self.bones[neck] + self.d_bones[:, neck]
+            self.bones[neck] = total[:n0].median(0).values
+            self.d_bones[:, neck] = total - self.bones[neck]
 
     def fit(self, center_xy=(0.0, 0.0)):
         cfg = self.cfg
@@ -524,6 +590,7 @@ class Fitter:
             posed_local=Vl.numpy(), posed_local_heads=bpl[..., :3, 3].numpy(),
             d_bones=self.d_bones.detach().numpy(),
             phenotype=dict(zip(self.body.phenotype_labels, torch.sigmoid(self.phen_logit).tolist())),
+            face=dict(zip(self.body.face_labels, torch.tanh(self.face_raw).tolist())),
             local=dict(zip(self.body.local_labels, torch.tanh(self.local_raw).tolist())),
             offsets=(self.offsets * self.offset_mask).detach().numpy(),
             frame_index=[f.index for f in self.frames],

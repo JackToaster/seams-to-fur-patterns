@@ -27,6 +27,14 @@ _SHAPE_PREFIXES = (
     "l-foot-scale", "r-foot-scale", "l-hand-scale", "r-hand-scale",
 )
 
+# Face shape, fitted only when there are close-ups of the head. Sideways shifts of
+# single features, expressions and skin details are left out.
+_FACE_PREFIXES = ("l-cheek", "r-cheek", "chin-", "l-ear", "r-ear", "eyebrows-", "l-eye-trans", "r-eye-trans",
+                  "l-eye-scale", "r-eye-scale", "l-eye-push", "r-eye-push", "forehead-", "head-angle", "head-trans-forward",
+                  "head-trans-up", "mouth-scale", "mouth-trans", "nose-")
+_FACE_EXCLUDE = ("mouth-trans-out", "nose-trans-out", "nose-septumangle-incr", "nose-nostrils-angle-up", "chin-cleft-incr",
+                 "l-ear-shape-triangle", "r-ear-shape-triangle", "nose-compression-uncompress")
+
 # Bones whose rotation the fitter estimates (fingers and toes stay at rest).
 POSE_BONES = (
     "pelvis.L", "upperleg01.L", "upperleg02.L", "lowerleg01.L", "lowerleg02.L", "foot.L",
@@ -59,17 +67,49 @@ class Body:
         self.phenotype_labels = list(m.phenotype_labels)
         self.local_labels = [l for l in m.local_change_labels if l.startswith(_SHAPE_PREFIXES)]
         self._local_index = torch.tensor([m.local_change_labels.index(l) for l in self.local_labels])
+        self.face_labels = [l for l in m.local_change_labels if l.startswith(_FACE_PREFIXES) and l not in _FACE_EXCLUDE]
+        self._face_index = torch.tensor([m.local_change_labels.index(l) for l in self.face_labels])
+        # (left, right) positions within face_labels, to keep faces near symmetric
+        self.face_pairs = torch.tensor([(i, self.face_labels.index("r" + l[1:])) for i, l in enumerate(self.face_labels)
+                                        if l.startswith("l-")])
+        self._mark_verts = None
         self.n_local_all = len(m.local_change_labels)
         self.bone_labels = list(m.bone_labels)
         self.pose_bone_index = torch.tensor([self.bone_labels.index(b) for b in POSE_BONES])
         self._edges = None
 
     # ---- shape -------------------------------------------------------------
-    def rest(self, phenotype: torch.Tensor, local: torch.Tensor) -> dict:
-        """Rest-pose model (no offsets). phenotype: (11,) local: (n_local,)."""
+    def mark_verts(self) -> dict:
+        """Vertices whose mean is each facial landmark (see landmarks.py)."""
+        if self._mark_verts is None:
+            m = self.model
+            zero = torch.zeros(len(self.local_labels))
+            ph = torch.full((len(self.phenotype_labels),), 0.5)
+            with torch.no_grad():
+                base = self.rest(ph, zero)["rest_vertices"][0]
+                dom = m.vertex_bone_indices[torch.arange(self.n_verts), m.vertex_bone_weights.argmax(1)]
+                name = [self.bone_labels[i] for i in dom.tolist()]
+                fwd = -base[:, 1]  # the rest model faces -y
+                out = {}
+                for s in "LR":
+                    e = torch.tensor([n == f"eye.{s}" for n in name])
+                    out[f"eye.{s}"] = torch.nonzero(e & (fwd > fwd[e].max() - 0.003))[:, 0]
+                    face = torch.zeros(len(self.face_labels))
+                    face[self.face_labels.index(f"{s.lower()}-ear-scale-incr")] = 1
+                    d = (self.rest(ph, zero, face)["rest_vertices"][0] - base).norm(dim=1)
+                    out[f"ear.{s}"] = torch.nonzero(d > 0.2 * d.max())[:, 0]
+                head = torch.tensor([n == "head" for n in name])
+                out["nose"] = torch.nonzero(head & (fwd > fwd[head].max() - 0.002))[:, 0]
+            self._mark_verts = out
+        return self._mark_verts
+
+    def rest(self, phenotype: torch.Tensor, local: torch.Tensor, face: torch.Tensor | None = None) -> dict:
+        """Rest-pose model (no offsets). phenotype: (11,) local: (n_local,) face: (n_face,)."""
         m = self.model
         local_all = torch.zeros(1, self.n_local_all, dtype=phenotype.dtype)
         local_all = local_all.index_put((torch.zeros_like(self._local_index), self._local_index), local)
+        if face is not None:
+            local_all = local_all.index_put((torch.zeros_like(self._face_index), self._face_index), face)
         facial = torch.zeros(1, len(m.facial_action_labels))
         coeffs = m._get_phenotype_blendshape_coefficients(phenotype[None], local_all, facial)
         return m.get_rest_model(coeffs)

@@ -243,6 +243,8 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -
     head_mm = []
     if heads:
         log("  refining head and neck from close-ups")
+        from .landmarks import FaceMarks
+        find_marks = FaceMarks()
         hf, hy = [], []
         for h in heads:
             hs = Sequence.load(h)
@@ -254,6 +256,9 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -
             hc, hec = load_colors(hs)
             new = head_points(hd, he, hs.intrinsics, camera_pose(up / np.linalg.norm(up), 0.0), hc, hec,
                               first_index=100 + len(hf))
+            for f, c, y in zip(new, hc, hi["yaw_deg"]):
+                f.marks, f.intr = find_marks(c, f.cam, y), hs.intrinsics
+            log(f"  eyes, nose and ears found per stop: {[len(f.marks) for f in new]}")
             log(f"  {h}: {len(new)} stops, {[len(f.pts) for f in new]} points")
             hf += new
             hy += list(np.radians(hi["yaw_deg"]))

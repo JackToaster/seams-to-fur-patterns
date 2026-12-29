@@ -20,7 +20,10 @@ torch.set_num_threads(int(g("threads", 1)))
 rng = np.random.default_rng(seed)
 body = Body()
 phen, local = random_shape(body, rng)
-rest = body.rest(phen, local)
+# face=0.4: random face shape too (near symmetric); 0 keeps the default face
+face = g("face", 0) * np.random.default_rng(2000 + seed).standard_normal(len(body.face_labels))
+face[body.face_pairs[:, 1]] = face[body.face_pairs[:, 0]] + 0.1 * face[body.face_pairs[:, 1]]
+rest = body.rest(phen, local, torch.tensor(np.clip(face, -1, 1), dtype=torch.float32))
 rv = rest["rest_vertices"][0]
 canon = off_model_bumps(body, rv.numpy().astype(float), body.vertex_normals(rv).numpy(), rng)
 gt = measure(canon, body, rest["rest_bone_heads"][0].numpy())["cm"]
@@ -123,6 +126,7 @@ f = Fitter(body, frames, cfg, stop_yaw=nominal, log=print if "v" in o else (lamb
 t0 = time.time(); f.fit(); el = time.time() - t0
 if g("heads", 0):  # level close-ups, then ones from above; camera height unknown to the fitter
     print("body only:", {k: round(v - gt[k], 1) for k, v in measure(f.result()["canonical"], body, f.result()["bone_heads"])["cm"].items() if k in ("neck", "head", "stature")}, flush=True)
+    from bodyscan.landmarks import visible
     hb = bones.copy()
     hb += np.radians(2) * rng.standard_normal(hb.shape) * (np.abs(bones).sum((0, 2)) > 0)[None, :, None]
     with torch.no_grad():
@@ -135,12 +139,28 @@ if g("heads", 0):  # level close-ups, then ones from above; camera height unknow
     for dz, aim in ((-0.12, -0.15), (0.30, -0.10))[: int(g("heads", 0))]:
         c = look_at(np.array([0, -0.65, top + dz]), np.array([0, 0, top + aim]))
         new = observe(H_, c, zmin=top - 0.42, voxel=0.003, head=True)
-        for q in new:
+        for q, v, y in zip(new, H_, np.degrees(nominal)):
+            if g("marks", 1):  # what the image detector would find, 4 px off
+                x = np.stack([v[body.mark_verts()[n]].mean(0) for n in visible(y)]) if visible(y) else np.zeros((0, 3))
+                x = (x - c[:3, 3]) @ c[:3, :3]
+                uv = x[:, :2] / x[:, 2:] * fx + [W / 2 - 0.5, H / 2 - 0.5] + rng.normal(0, 4, (len(x), 2))
+                q.marks = dict(zip(visible(y), uv))
             q.pts, q.cam = q.pts - np.float32([0, 0, c[2, 3]]), c - np.array([[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, c[2, 3]], [0, 0, 0, 0]])
         hf += new
     t1 = time.time()
     f.refine_head(hf, np.tile(nominal, int(g("heads", 0))))
     print(f"head stage {time.time() - t1:.0f}s, residuals mm", np.round(1000 * np.array(f.stop_residuals()[K:]), 1))
+    # skull and face surface against the truth, after lining the heads up
+    from bodyscan.reconstruct import _horn
+    A, hm = f.result()["canonical"], f.head_mask.numpy() & (canon[:, 2] > canon[f.head_mask.numpy(), 2].max() - 0.22)
+    T = _horn(A[hm], canon[hm])
+    sc, A = f._stop_scene(canon), A @ T[:3, :3].T + T[:3, 3]
+    for _ in range(15):
+        T = _horn(A[hm], sc.compute_closest_points(o3c.Tensor(A[hm].astype(np.float32)))["points"].numpy())
+        A = A @ T[:3, :3].T + T[:3, 3]
+    e_ = np.abs(sc.compute_distance(o3c.Tensor(A[hm].astype(np.float32))).numpy()) * 1000
+    v_ = np.linalg.norm(A[hm] - canon[hm], axis=1) * 1000
+    print(f"head surface error mm: median {np.median(e_):.1f} p95 {np.percentile(e_, 95):.1f}; same-vertex: median {np.median(v_):.1f} p95 {np.percentile(v_, 95):.1f}")
 res = f.result()
 m = measure(res["canonical"], body, res["bone_heads"])["cm"]
 e = {k: m[k] - gt[k] for k in gt}
