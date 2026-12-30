@@ -195,6 +195,17 @@ metres, with the feet on z = 0.
 writes `body_rigged.blend`: the fitted body as quads with UVs, a skeleton and skin weights. Its rest
 pose is the A-pose; the actions `A-pose`, `T-pose` and `Standing` hold the exported poses. Needs Blender.
 
+To bring it into another scene, build and install the importer extension:
+
+```fish
+blender --command extension build --source-dir ../body_scan_importer --output-dir /tmp
+blender --command extension install-file --repo user_default --enable /tmp/body_scan_importer-0.1.0.zip
+```
+
+Then use **File > Import > Body Scan** and pick the reconstruction folder or its `body_rigged.blend`.
+The **Body Scan** tab in the 3D view's sidebar (N) switches the selected scan between scan pose, A-pose
+and T-pose.
+
 ## Checking against a tape
 
 ```fish

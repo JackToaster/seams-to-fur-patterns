@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "body_scan_importer"
+version = "0.1.0"
+name = "Body Scan Importer"
+tagline = "Import rigged body scans and switch between scan, A and T pose"
+maintainer = "Jack LeFevre <claude@jacklefevre.com>"
+type = "add-on"
+
+tags = ["Import-Export", "Rigging"]
+
+license = [
+    "SPDX:GPL-3.0-or-later",
+]
+
+blender_version_min = "5.0.0"
+
+permissions = { files = "Read rigged body scans" }
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+    "*.pyc",
+]
