@@ -141,6 +141,7 @@ def reconstruct(seq_dir: Path, out: Path, cfg: FitConfig | None = None, use_gt_m
     on_floor = lambda V: V - np.array([0.0, 0.0, V[:, 2].min()])
     write_obj(out / "body_stance.obj", on_floor(res["stance"]), F)
     write_obj(out / "body_apose.obj", on_floor(res["canonical"]), F)
+    write_obj(out / "body_tpose.obj", on_floor(res["tpose"]), F)
     m = measure(res["stance"], body, res["stance_bone_heads"])
     m_apose = measure(res["canonical"], body, res["bone_heads"])
     report = dict(measurements_cm=m["cm"], measurements_apose_cm=m_apose["cm"], levels_m=m["levels_m"],

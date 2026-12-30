@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import open3d as o3d
@@ -63,7 +63,9 @@ class FitConfig:
     w_base_pose: float = 1e-7
     w_dmean: float = 1e-3
     w_view_depth: float = 0.0  # >0 suppresses per-frame motion along the ray (helps statues, hurts real sway)
-    w_floor: float = 1.0  # soles on the floor plane z=0 (world frame from gravity_align)
+    w_floor: float = 1.0  # soles flat on the floor plane z=0 (world frame from gravity_align)
+    foot_length: tuple[float, float] | None = None  # metres, left and right, heel to longest toe
+    w_foot: float = 1.0
     w_outline: float = 0.5  # body outline in the image, for frames that have one
     max_points_per_frame: int = 2500
     per_frame_pose: bool = True
@@ -85,7 +87,7 @@ class Fitter:
         for f in frames:
             if len(f.pts) > self.cfg.max_points_per_frame:
                 sel = rng.choice(len(f.pts), self.cfg.max_points_per_frame, replace=False)
-                f = FramePoints(f.index, f.t, f.cam, f.pts[sel], f.nrm[sel], f.outline, f.outline_n, f.intr, f.head)
+                f = replace(f, pts=f.pts[sel], nrm=f.nrm[sel])
             self.frames.append(f)
         K = len(self.frames)
         nb = len(POSE_BONES)
@@ -94,6 +96,8 @@ class Fitter:
         self.local_raw = z(len(body.local_labels))
         self.face_raw = z(len(body.face_labels))  # stays zero without close-ups
         self.offsets = z(body.n_verts)
+        self.foot_stretch = z(2)  # left, right: see Body.stretch_feet
+        self._unstretched = None
         self.root_rot = z(3)
         self.root_t = z(3)
         self.bones = z(nb, 3)
@@ -116,6 +120,7 @@ class Fitter:
         self.lap_weight = torch.ones(body.n_verts)
         self.mark_sigma = 0.01
         self.floor_frames = torch.ones(K, dtype=torch.bool)
+        self.fit_feet = False  # flat soles and a measured length, once the feet point the right way
         self.faces = body.faces
         self.corr = None
         # the two faces on each side of every edge, for finding the outline
@@ -129,10 +134,9 @@ class Fitter:
         # sole vertices: foot/toe vertices within 1.5 cm of each foot's lowest point
         tv = body.model.template_vertices.numpy()
         self.soles = []
-        for side in "LR":
-            foot = np.array([l.endswith("." + side) and l.startswith(("foot", "toe")) for l in dom])
-            zmin = tv[foot, 2].min()
-            self.soles.append(torch.from_numpy(np.nonzero(foot & (tv[:, 2] < zmin + 0.015))[0]))
+        for foot in body.foot_verts():
+            z_ = tv[foot, 2]
+            self.soles.append(foot[z_ < z_.min() + 0.015])
         torso = ("spine", "pelvis", "clavicle", "shoulder")
         self.d_mask = torch.tensor([[0.0 if (not self.cfg.per_frame_torso and b.startswith(torso)) else 1.0]
                                     for b in POSE_BONES])
@@ -144,7 +148,26 @@ class Fitter:
         rest = self.body.rest(phen, local, torch.tanh(self.face_raw))
         rv = rest["rest_vertices"][0]
         n = self.body.vertex_normals(rv).detach()
-        return rest, rv + (self.offsets * self.offset_mask)[:, None] * n
+        rv = rv + (self.offsets * self.offset_mask)[:, None] * n
+        self._unstretched = ({k: rest[k].detach() for k in ("rest_bone_heads", "rest_bone_poses")}, rv.detach())
+        return self.body.stretch_feet(rest, rv, self.foot_stretch)
+
+    def foot_lengths(self) -> torch.Tensor:
+        """Heel to longest toe (metres), left and right. Differentiable in the foot
+        stretch only: a measured foot must not change anything else about the body."""
+        if self._unstretched is None:
+            self.shape()
+        return self.body.foot_lengths(self.body.stretch_feet(*self._unstretched, self.foot_stretch)[1])
+
+    def _start_foot_length(self):
+        """Give the feet their measured length at once, so that toes can be matched."""
+        for _ in range(8):
+            with torch.no_grad():
+                self.shape()
+            n = self.foot_lengths()
+            g = torch.autograd.grad(n.sum(), self.foot_stretch)[0]
+            with torch.no_grad():
+                self.foot_stretch += (torch.tensor(self.cfg.foot_length) - n) / g.clamp(min=0.05)
 
     def posed(self, frames=None, return_bones=False, with_root=True, shape=None):
         rest, rv = shape if shape is not None else self.shape()
@@ -299,7 +322,7 @@ class Fitter:
                + cfg.w_local * (torch.tanh(self.local_raw) ** 2).sum()
                + cfg.w_face * (face ** 2).sum()
                + cfg.w_face_sym * ((face[self.body.face_pairs[:, 0]] - face[self.body.face_pairs[:, 1]]) ** 2).sum()
-               + cfg.w_base_pose * (self.bones ** 2).sum())
+               + cfg.w_base_pose * (self.bones ** 2).sum() + 1e-5 * (self.foot_stretch ** 2).sum())
         if cfg.w_view_depth and self.cfg.per_frame_pose:
             # Per-frame motion along the camera ray trades off against body size
             # (shrink + move toward the camera fits a one-sided view equally
@@ -312,10 +335,18 @@ class Fitter:
             disp = bp[:, bi, :3, 3] - bp0[:, bi, :3, 3]
             along = (disp * self.view_dir[ids][:, None, :]).sum(-1)
             reg = reg + cfg.w_view_depth * (along ** 2).mean()
-        if cfg.w_floor:
+        if cfg.w_floor and self.floor_frames[ids].any():
             for sole in self.soles:
                 z = V[self.floor_frames[ids]][:, sole, 2]
-                reg = reg + cfg.w_floor * ((z.min(1).values ** 2).mean() + (torch.relu(-z) ** 2).mean())
+                touch = z.min(1).values
+                if self.fit_feet:
+                    # The whole sole, not just its lowest point: depth can't tell a sole from
+                    # the floor, so nothing else keeps toes or heels from floating.
+                    h = shp[1][sole, 2].detach()
+                    touch = z - (h - h.min())
+                reg = reg + cfg.w_floor * ((touch ** 2).mean() + (torch.relu(-z) ** 2).mean())
+        if cfg.foot_length and self.fit_feet:
+            reg = reg + cfg.w_foot * ((self.foot_lengths() - torch.tensor(cfg.foot_length)) ** 2).sum()
         db = self.d_bones[ids]
         dr = torch.cat([self.d_root_rot[ids], self.d_root_t[ids] * 5], 1)
         reg = reg + cfg.w_dpose * ((db ** 2).sum() + (dr ** 2).sum()) / len(ids)
@@ -375,8 +406,12 @@ class Fitter:
             v0, _ = self.stance()
             z0 = -float(v0[:, 2].min())
         best = None
-        for h in range(cfg.yaw_hypotheses):
-            yaw = 2 * math.pi * h / cfg.yaw_hypotheses
+        yaws = [2 * math.pi * h / cfg.yaw_hypotheses for h in range(cfg.yaw_hypotheses)]
+        if self.stops:
+            # A guided scan starts facing the camera. Don't search the other way: from
+            # this rough fit, front and back look nearly alike (17.8 against 18.0 mm).
+            yaws = [y for y in yaws if math.cos(y) > 0.5]
+        for yaw in yaws:
             with torch.no_grad():
                 self.root_rot.copy_(torch.tensor([0, 0, yaw]))
                 self.root_t.copy_(torch.tensor([center_xy[0], center_xy[1], z0]))
@@ -409,6 +444,14 @@ class Fitter:
             V = self.posed().numpy()
         return [float(np.median(self._stop_scene(v).compute_distance(o3c.Tensor(f.pts)).numpy()))
                 for v, f in zip(V, self.frames)]
+
+    def foot_residual(self, top: float = 0.10) -> float:
+        """Median distance (metres) from scan points near the floor to the body."""
+        with torch.no_grad():
+            V = self.posed().numpy()
+        d = [self._stop_scene(v).compute_distance(o3c.Tensor(f.pts[f.pts[:, 2] < top])).numpy()
+             for v, f in zip(V, self.frames) if not f.head and (f.pts[:, 2] < top).any()]
+        return float(np.median(np.concatenate(d))) if d else float("nan")
 
     def relocate_stops(self, yaw_offsets_deg=(-60, -40, -20, 0, 20, 40, 60), iters=12, frames=None):
         """Search each stop's yaw and floor position on its own. The joint
@@ -461,6 +504,42 @@ class Fitter:
                 now = self.posed([k])[0].numpy()
                 self.stop_t[k, :dims] += torch.tensor((v - now).mean(0)[:dims], dtype=torch.float32)
             self.log(f"  stop {k}: turned {np.degrees(a):+.0f} deg, score {1000 * score:.0f} mm")
+
+    def aim_feet(self, offsets_deg=range(-45, 46, 9), top: float = 0.10):
+        """Search the direction each foot points in at each stop. A foot that is 20
+        degrees off can't get there by gradient steps: its toes match nothing."""
+        ids = [k for k, f in enumerate(self.frames) if not f.head]
+        heads = [self.body.bone_labels.index(f"foot.{s}") for s in "LR"]
+        with torch.no_grad():
+            start = self.d_bones.clone()
+            V, bp = self.posed(ids, return_bones=True)
+            ankles = bp[:, heads, :2, 3].numpy()
+            pts = []
+            for j, k in enumerate(ids):
+                p = self.frames[k].pts[self.frames[k].pts[:, 2] < top]
+                d = np.linalg.norm(p[:, None, :2] - ankles[j][None], axis=2)
+                pts.append([p[(d.argmin(1) == s) & (d.min(1) < 0.3)] for s in (0, 1)])
+            score = np.zeros((len(offsets_deg), len(ids), 2))
+            bone = [POSE_BONES.index(f"foot.{s}") for s in "LR"]
+            for o, deg in enumerate(offsets_deg):
+                self.d_bones.copy_(start)
+                self.d_bones[:, bone, 2] += math.radians(deg)
+                for j, v in enumerate(self.posed(ids).numpy()):
+                    sc = self._stop_scene(v)
+                    for s in (0, 1):
+                        if len(pts[j][s]) > 50:
+                            d = sc.compute_distance(o3c.Tensor(pts[j][s])).numpy()
+                            score[o, j, s] = np.minimum(d, 0.05).mean()
+            best = np.array(offsets_deg)[score.argmin(0)]
+            best[score.max(0) == 0] = 0  # unseen
+            self.d_bones.copy_(start)
+            self.d_bones[ids, bone[0], 2] += torch.tensor(np.radians(best[:, 0]), dtype=torch.float32)
+            self.d_bones[ids, bone[1], 2] += torch.tensor(np.radians(best[:, 1]), dtype=torch.float32)
+            mean = self.d_bones[ids][:, bone].mean(0)  # the base pose is the mean stance
+            self.bones[bone] += mean
+            for b, m in zip(bone, mean):
+                self.d_bones[ids, b] -= m
+        self.log(f"  feet turned per stop (deg): left {best[:, 0].tolist()}, right {best[:, 1].tolist()}")
 
     def refine_head(self, frames: list[FramePoints], stop_yaw, iters=(60, 110, 130, 60)):
         """After ``fit``: add close-ups of head and neck, and refine only the head
@@ -556,22 +635,35 @@ class Fitter:
                    dict(params=[self.phen_logit], lr=0.03), dict(params=[self.local_raw], lr=0.03),
                    *self._stop_groups(0.005, 0.003), *(self._per_frame_groups(0.005, 0.0) if self.stops else [])],
                   cfg.iters[1], cfg.sigma[1], cfg.max_corr[1], label="B shape")
+        # Any earlier, long flat feet get stuck pointing the wrong way.
+        self.fit_feet = True
+        if cfg.foot_length:
+            self._start_foot_length()
+        if self.stops:
+            self.aim_feet()
         self._run([dict(params=[self.root_rot, self.bones], lr=0.005), dict(params=[self.root_t], lr=0.002),
                    dict(params=[self.phen_logit], lr=0.02), dict(params=[self.local_raw], lr=0.02),
+                   dict(params=[self.foot_stretch], lr=0.005),
                    *self._per_frame_groups(0.005, 0.002), *self._stop_groups(0.005, 0.002)],
                   cfg.iters[2], cfg.sigma[2], cfg.max_corr[2], label="C shape+wiggle")
+        if self.stops:
+            self.aim_feet(range(-15, 16, 5))
         self._run([dict(params=[self.root_rot, self.bones], lr=0.002), dict(params=[self.root_t], lr=0.001),
                    dict(params=[self.phen_logit], lr=0.01), dict(params=[self.local_raw], lr=0.01),
+                   dict(params=[self.foot_stretch], lr=0.002),
                    *self._per_frame_groups(0.003, 0.001), *self._stop_groups(0.002, 0.001), dict(params=[self.offsets], lr=0.0005)],
                   cfg.iters[3], cfg.sigma[3], cfg.max_corr[3], label="D detail")
 
     # ------------------------------------------------------------- results
     def stance(self) -> torch.Tensor:
-        """The fitted shape in the subject's mean stance (base pose, no root
-        transform, no per-frame wiggle) - what a tape measure would see."""
+        """The fitted shape in the subject's mean stance (base pose, no per-frame
+        wiggle) - what a tape measure would see. Facing -y at the origin, but leaning
+        as the subject did: the ankles only make the feet flat together with it."""
         rest, rv = self.shape()
-        z = torch.zeros(1, 3)
-        P = self.body.pose_matrices(z, z, self.bones[None])
+        R = roma.rotvec_to_rotmat(self.root_rot)
+        yaw = torch.atan2(-R[0, 1], R[1, 1])  # of the facing direction, R @ (0, -1, 0)
+        lean = roma.rotvec_to_rotmat(torch.stack([0 * yaw, 0 * yaw, -yaw])) @ R
+        P = self.body.pose_matrices(roma.rotmat_to_rotvec(lean)[None], torch.zeros(1, 3), self.bones[None])
         v, bp = self.body.posed(rest, rv, P)
         return v[0], bp[0]
 
@@ -581,9 +673,14 @@ class Fitter:
             V = self.posed().numpy()
             Vl, bpl = self.posed(return_bones=True, with_root=False)
             sv, sbp = self.stance()
+        tv, tb = self.body.t_pose({k: v.detach() for k, v in rest.items() if torch.is_tensor(v)}, rv)
+        motion = lambda bp: (bp.double() @ rest["rest_bone_poses"][0].double().inverse()).numpy()
         return dict(
             stance=sv.numpy().astype(np.float64),
             stance_bone_heads=sbp[:, :3, 3].numpy(),
+            tpose=tv.numpy().astype(np.float64),
+            # how each bone (J,4,4) moved from the A-pose, for rigging
+            tpose_motion=motion(tb), stance_motion=motion(sbp),
             canonical=rv.numpy().astype(np.float64),
             bone_heads=rest["rest_bone_heads"][0].numpy(),
             posed=V,

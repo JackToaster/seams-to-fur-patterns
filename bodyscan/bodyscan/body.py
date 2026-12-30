@@ -73,6 +73,7 @@ class Body:
         self.face_pairs = torch.tensor([(i, self.face_labels.index("r" + l[1:])) for i, l in enumerate(self.face_labels)
                                         if l.startswith("l-")])
         self._mark_verts = None
+        self._foot_verts = None
         self.n_local_all = len(m.local_change_labels)
         self.bone_labels = list(m.bone_labels)
         self.pose_bone_index = torch.tensor([self.bone_labels.index(b) for b in POSE_BONES])
@@ -102,6 +103,46 @@ class Body:
                 out["nose"] = torch.nonzero(head & (fwd > fwd[head].max() - 0.002))[:, 0]
             self._mark_verts = out
         return self._mark_verts
+
+    def foot_verts(self) -> list[torch.Tensor]:
+        """Vertices of the left and the right foot, toes included."""
+        if self._foot_verts is None:
+            m = self.model
+            dom = m.vertex_bone_indices[torch.arange(self.n_verts), m.vertex_bone_weights.argmax(1)].tolist()
+            name = [self.bone_labels[i] for i in dom]
+            self._foot_verts = [torch.tensor([i for i, l in enumerate(name) if l.endswith("." + s) and l.startswith(("foot", "toe"))])
+                                for s in "LR"]
+        return self._foot_verts
+
+    def foot_lengths(self, verts: torch.Tensor) -> torch.Tensor:
+        """Heel to longest toe of the left and right foot, in the unit of verts (V,3)."""
+        a = torch.arange(0, np.pi, np.radians(1), dtype=verts.dtype)
+        p = [verts[f, :2] @ torch.stack([a.cos(), a.sin()]) for f in self.foot_verts()]
+        return torch.stack([(q.amax(0) - q.amin(0)).max() for q in p])
+
+    def stretch_feet(self, rest_out: dict, verts: torch.Tensor, amount: torch.Tensor) -> tuple[dict, torch.Tensor]:
+        """Lengthen the left and right foot in front of the ankle by about ``amount``
+        (0.1 = 10%), toes and their bones included. Anny's own foot sizes also move the
+        heel back and thicken the ankle."""
+        m = self.model
+        heads = rest_out["rest_bone_heads"][0]
+        shift_v, shift_b = torch.zeros_like(verts), torch.zeros_like(heads)
+        for s, t in zip("LR", amount):
+            part = torch.tensor([float(l.endswith("." + s) and l.startswith(("foot", "toe"))) for l in self.bone_labels])
+            toe = torch.tensor([l.startswith("toe") and l.endswith("-1." + s) for l in self.bone_labels])
+            ankle = heads[self.bone_labels.index(f"foot.{s}")].detach()
+            axis = (heads[toe].mean(0).detach() - ankle) * torch.tensor([1.0, 1.0, 0.0])
+            axis = axis / axis.norm()
+
+            def shift(x, w):
+                a = torch.relu((x - ankle) @ axis)
+                return (t * w * a * a / (a + 0.02))[:, None] * axis  # starts smoothly
+
+            shift_v = shift_v + shift(verts, (m.vertex_bone_weights * part[m.vertex_bone_indices]).sum(1))
+            shift_b = shift_b + shift(heads, part)
+        poses = rest_out["rest_bone_poses"].clone()
+        poses[0, :, :3, 3] = poses[0, :, :3, 3] + shift_b
+        return {**rest_out, "rest_bone_heads": (heads + shift_b)[None], "rest_bone_poses": poses}, verts + shift_v
 
     def rest(self, phenotype: torch.Tensor, local: torch.Tensor, face: torch.Tensor | None = None) -> dict:
         """Rest-pose model (no offsets). phenotype: (11,) local: (n_local,) face: (n_face,)."""
@@ -141,6 +182,46 @@ class Body:
         transforms, bone_poses = m.get_bone_transforms(pose, rest_out["rest_bone_poses"])
         verts = m.get_skinned_vertices(rest_vertices[None].expand(pose.shape[0], -1, -1), transforms)
         return verts, bone_poses
+
+    def t_pose(self, rest_out: dict, rest_vertices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The shape with both arms straight out sideways, palms down; the rest stays in
+        the A-pose. Returns vertices (V,3) and bone poses (J,4,4)."""
+        zero = torch.zeros(1, 3)
+        with torch.no_grad():
+            v, bp = self.posed(rest_out, rest_vertices, self.pose_matrices(zero, zero, self.t_pose_bones(rest_out)[None]))
+        return v[0], bp[0]
+
+    def t_pose_bones(self, rest_out: dict) -> torch.Tensor:
+        """Rotation vectors (len(POSE_BONES), 3) of the T-pose."""
+        # the joints share the lift, mostly the upper arm: raising that alone creases the shoulder
+        stiff = dict(clavicle=1.0, shoulder01=0.3, upperarm01=0.05, lowerarm01=0.05, wrist=0.05)
+        bones = [f"{b}.{s}" for s in "LR" for b in stiff]
+        at = [POSE_BONES.index(b) for b in bones]
+        cost = torch.tensor([stiff[b[:-2]] for b in bones])[:, None]
+        head = lambda bp, n: bp[0, self.bone_labels.index(n), :3, 3]
+        rot = torch.zeros(len(bones), 3, requires_grad=True)
+        zero = torch.zeros(1, 3)
+
+        full = lambda: torch.zeros(len(POSE_BONES), 3).index_put((torch.tensor(at),), rot)
+
+        opt = torch.optim.LBFGS([rot], max_iter=200, line_search_fn="strong_wolfe", tolerance_change=1e-10)
+
+        def closure():
+            opt.zero_grad()
+            _, bp = self.model.get_bone_transforms(self.pose_matrices(zero, zero, full()[None]), rest_out["rest_bone_poses"])
+            loss = 1e-4 * (cost * rot ** 2).sum()
+            for s, x in (("L", 1.0), ("R", -1.0)):
+                chain = [head(bp, f"{b}.{s}") for b in ("upperarm01", "lowerarm01", "wrist", "finger3-1")]
+                for a, b in zip(chain[:-1], chain[1:]):
+                    d = torch.nn.functional.normalize(b - a, dim=0)
+                    loss = loss + ((d - torch.tensor([x, 0.0, 0.0])) ** 2).sum()
+                across = torch.nn.functional.normalize(head(bp, f"finger5-1.{s}") - head(bp, f"finger2-1.{s}"), dim=0)
+                loss = loss + 0.3 * (across[2] ** 2 + torch.relu(-across[1]) ** 2)  # index finger in front
+            loss.backward()
+            return loss
+
+        opt.step(closure)
+        return full().detach()
 
     # ---- mesh helpers ------------------------------------------------------
     @property

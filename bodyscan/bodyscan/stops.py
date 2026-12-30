@@ -51,6 +51,28 @@ def foreground(depth: np.ndarray, empty: np.ndarray, margin: float = 0.04) -> np
     return fg.astype(bool)
 
 
+def low_foreground(depth: np.ndarray, empty: np.ndarray, near: np.ndarray, intr: Intrinsics, cam: np.ndarray,
+                   height: float = 0.012, reach: float = 0.12) -> np.ndarray:
+    """Toes and heel edges: pixels a little above the empty room's floor and joined to
+    the body ``near`` within ``reach`` metres. Seen at a slant they are too close to the
+    floor for ``foreground``, which took 8 cm off a real foot."""
+    z = lambda d: point_map(d, intr) @ cam[2, :3] + cam[2, 3]
+    ze, zd = z(empty), z(depth)
+    floor = (empty > 0) & (np.abs(ze) < 0.03)
+    low = (depth > 0) & floor & (depth < empty) & (zd - ze > height) & (zd < 0.10)
+    low = cv2.morphologyEx(low.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
+    foot = near & (zd < 0.15)
+    if not foot.any():
+        return np.zeros_like(low)
+    n, lab = cv2.connectedComponents((low | foot).astype(np.uint8))
+    joined = np.zeros(n, bool)
+    joined[np.unique(lab[foot])] = True
+    joined[0] = False
+    px = max(1, round(reach * intr.fx / float(np.median(depth[foot]))))
+    close = cv2.distanceTransform((~foot).astype(np.uint8), cv2.DIST_L2, 5) < px
+    return low & joined[lab] & close
+
+
 def outline(mask: np.ndarray, color: np.ndarray, empty_color: np.ndarray, border: int = 6,
             min_contrast: float = 20.0) -> tuple[np.ndarray, np.ndarray]:
     """Sub-pixel body outline (M,2) and outward normals from colour.
@@ -157,7 +179,7 @@ def stop_points(depths: list[np.ndarray], empty: np.ndarray, intr: Intrinsics, c
     axis = np.median(xy, 0)
     # the visible surface is on the camera's side of the body axis
     axis = axis + 0.1 * axis / np.linalg.norm(axis)
-    frames = [extract(z, intr, cam, m, axis, radius=0.75, z_floor=0.015, max_range=max_range,
+    frames = [extract(z, intr, cam, m | low_foreground(z, empty, m, intr, cam), axis, radius=0.75, z_floor=0.015, max_range=max_range,
                       max_incidence_deg=72, mask_dilate=1, index=k, t=float(k))
               for k, (z, m) in enumerate(zip(depths, masks))]
     if colors is not None:
@@ -212,7 +234,10 @@ def load_colors(seq: Sequence, max_frames: int = 9) -> tuple[list[np.ndarray], n
     return [med(ids) for ids in info["frames"]], med(info["empty"])
 
 
-def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -> dict:
+def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=(), foot_length=None) -> dict:
+    """``foot_length``: measured (left, right) heel to longest toe, metres."""
+    import torch
+
     from .body import Body
     from .fit import FitConfig, Fitter
     from .measure import measure
@@ -237,7 +262,10 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -
         write_ply(out / f"stop_{f.index}.ply", f.pts)
     log("[3/4] fitting Anny")
     body = Body()
-    fitter = Fitter(body, frames, cfg or FitConfig(per_frame_torso=True), log=log, stop_yaw=np.radians(info["yaw_deg"]))
+    cfg = cfg or FitConfig(per_frame_torso=True)
+    if foot_length:
+        cfg.foot_length = tuple(foot_length)
+    fitter = Fitter(body, frames, cfg, log=log, stop_yaw=np.radians(info["yaw_deg"]))
     fitter.fit(center_xy=tuple(axis))
     body_mm = [round(1000 * x, 1) for x in fitter.stop_residuals()]
     head_mm = []
@@ -277,10 +305,19 @@ def reconstruct_stops(seq_dir: Path, out: Path, cfg=None, log=print, heads=()) -
     drop = lambda V: V - np.array([0, 0, V[:, 2].min()])
     write_obj(out / "body_stance.obj", drop(res["stance"]), body.faces_np)
     write_obj(out / "body_apose.obj", drop(res["canonical"]), body.faces_np)
+    write_obj(out / "body_tpose.obj", drop(res["tpose"]), body.faces_np)
     m, ma = (measure(res["stance"], body, res["stance_bone_heads"]), measure(res["canonical"], body, res["bone_heads"]))
+    with torch.no_grad():
+        feet = (100 * fitter.foot_lengths()).numpy().round(1).tolist()
+    log(f"  foot length left/right: {feet} cm" + ("" if cfg.foot_length else " (a guess: pass --foot-length)"))
+    foot_mm = round(1000 * fitter.foot_residual(), 1)
+    log(f"  median scan-to-body distance at the feet: {foot_mm} mm")
+    if foot_mm > 6:
+        log("  WARNING: the feet did not fit; don't trust their shape or direction, or the ankles")
     report = dict(measurements_cm=m["cm"], measurements_apose_cm=ma["cm"], levels_m=m["levels_m"],
                   phenotype=res["phenotype"], stop_yaw_deg=np.degrees(res["stop_yaw"]).round(1).tolist(),
                   stop_fit_mm=fit_mm, bad_stops=bad, head_fit_mm=head_mm,
+                  foot_length_cm=feet, foot_length_measured=bool(cfg.foot_length), foot_fit_mm=foot_mm,
                   camera_height_m=d, seconds=round(time.time() - t0, 1), fit_config=asdict(fitter.cfg))
     np.savez_compressed(out / "fit.npz", **{k: v for k, v in res.items() if isinstance(v, np.ndarray)})
     (out / "measurements.json").write_text(json.dumps(report, indent=1))

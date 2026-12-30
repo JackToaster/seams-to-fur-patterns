@@ -16,7 +16,7 @@ capture ──► person masks ──► camera tracking on the room ──► f
                                                              ▼
                       Anny fit: shared shape + per-vertex offsets, per-frame wiggle pose
                                                              ▼
-                      body_stance.obj · body_apose.obj · measurements.json
+                      body_stance.obj · body_apose.obj · body_tpose.obj · measurements.json
 ```
 
 There are two ways to scan:
@@ -90,6 +90,17 @@ A red cross comes with what to change. `r` rotates the picture if it isn't uprig
 
 `--lead`, `--hold`, `--turn` and `--stops` change the timing, `--no-voice` leaves only the tones, and
 `--fullscreen` starts that way.
+
+**Feet.** Depth can't tell the lowest centimetre of a foot from the floor, so the scan alone gets foot
+length wrong (it came out 4 cm short on a real person). Measure barefoot from the heel to the longest toe and pass it
+in cm, once or as left,right:
+
+```fish
+.venv/bin/bodyscan reconstruct-stops scans/alex-<time> out/alex --foot-length 28.5
+```
+
+Only the part in front of the ankle is stretched to it; heel and ankle come from the scan. The soles
+are assumed flat on the floor. A warning is printed if the feet don't match the scan.
 
 Clothing and arm pose are as for the orbit below. Shorts add to the hip girth. The angles don't have
 to be exact, and small pose changes between stops are fine.
@@ -166,6 +177,7 @@ tape, where body scans alone were 2-9 cm small.
 |---|---|
 | `body_stance.obj` | fitted body in the person's mean standing pose (measurements come from this) |
 | `body_apose.obj` | the same body in Anny's canonical A-pose |
+| `body_tpose.obj` | the same body with the arms straight out sideways, palms down |
 | `measurements.json` | girths/lengths in cm, plus fitted phenotype |
 | `scan_points.ply` | the body points that were fitted, for a visual check |
 | `cameras.npy` | camera-to-world poses (floor at z=0, z up) |
@@ -173,6 +185,15 @@ tape, where body scans alone were 2-9 cm small.
 
 OBJs are written Y-up, so Blender's default OBJ import lands them Z-up, facing −Y, in
 metres, with the feet on z = 0.
+
+### Rigged model for Blender
+
+```fish
+.venv/bin/bodyscan rig out/alex
+```
+
+writes `body_rigged.blend`: the fitted body as quads with UVs, a skeleton and skin weights. Its rest
+pose is the A-pose; the actions `A-pose`, `T-pose` and `Standing` hold the exported poses. Needs Blender.
 
 ## Checking against a tape
 

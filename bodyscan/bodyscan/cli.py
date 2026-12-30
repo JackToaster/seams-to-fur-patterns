@@ -7,6 +7,14 @@ import json
 from pathlib import Path
 
 
+def foot_length(s: str) -> tuple[float, float]:
+    """"28.5" or "28.5,28" (left,right) in cm -> metres."""
+    v = [float(x) for x in s.split(",")]
+    if len(v) not in (1, 2) or not all(12 <= x <= 40 for x in v):
+        raise argparse.ArgumentTypeError("give centimetres, e.g. 28.5, or left,right as 28.5,28.2")
+    return v[0] / 100, v[-1] / 100
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bodyscan")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -63,11 +71,20 @@ def main(argv=None):
     rs.add_argument("out", type=Path)
     rs.add_argument("--head", type=Path, action="append", default=[], metavar="SEQ",
                     help="close-up scan from `view --head` of the same person; may be repeated")
+    rs.add_argument("--foot-length", type=foot_length, metavar="CM",
+                    help="barefoot heel to longest toe, or left,right; the scan can't measure feet itself")
 
     ch = sub.add_parser("chart", help="printable measurement chart (PDF/PNG) of a reconstruction, to check with a tape")
     ch.add_argument("out", type=Path, help="reconstruction folder containing fit.npz")
 
+    rg = sub.add_parser("rig", help="rigged quad mesh of a reconstruction as body_rigged.blend (needs Blender)")
+    rg.add_argument("out", type=Path, help="reconstruction folder containing fit.npz")
+
     a = ap.parse_args(argv)
+    if a.cmd == "rig":
+        from .rig import export_rig
+
+        export_rig(a.out)
     if a.cmd == "chart":
         from .chart import make_chart
 
@@ -84,7 +101,7 @@ def main(argv=None):
     if a.cmd == "reconstruct-stops":
         from .stops import reconstruct_stops
 
-        reconstruct_stops(a.seq, a.out, heads=a.head)
+        reconstruct_stops(a.seq, a.out, heads=a.head, foot_length=a.foot_length)
     if a.cmd == "capture":
         from .capture import record
 
