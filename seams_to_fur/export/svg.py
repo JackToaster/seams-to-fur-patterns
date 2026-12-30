@@ -40,7 +40,7 @@ LAYER_COLORS = {
     "cut": "#000000",  # 00 - seam-allowance cut line + notch slits
     "sew": "#0000FF",  # 01 - sew line (mark/score only)
     "mark": "#FF0000",  # 02 - grain arrow + all text
-    "guide": "#808080",  # 16 - fur-type group boxes (layout aid; disable output)
+    "guide": "#808080",  # 16 - sheet frames / fur-type boxes (layout aid; disable output)
 }
 
 # A dashed box drawn around each fur_type row group (see
@@ -53,6 +53,8 @@ LAYER_COLORS = {
 GROUP_BOX_PADDING_MM = 8.0
 GROUP_LABEL_FONT_MM = 6.0
 GROUP_BOX_TOP_PADDING_MM = GROUP_BOX_PADDING_MM + GROUP_LABEL_FONT_MM * 1.6
+# From a packed sheet's frame up to its label.
+SHEET_LABEL_GAP_MM = 4.0
 
 
 def _polyline_points_attr(points):
@@ -70,7 +72,7 @@ def _text_path(strokes, color):
     return f'<path d="{d}" fill="none" stroke="{color}" stroke-width="0.2" />'
 
 
-def build_svg(pieces, margin_mm=10.0):
+def build_svg(pieces, margin_mm=10.0, sheets=None):
     """pieces: list of dicts - see operators/export_common.py's
     gather_piece_export_data docstring for the full field list (name,
     boundary_mm, cut_line_mm, label_pos_mm/label_text/label_number/
@@ -91,6 +93,12 @@ def build_svg(pieces, margin_mm=10.0):
     underlined, so 6/9-style numbers stay unambiguous however the piece
     is later rotated on the cutting bed. Fur-type group boxes come first,
     in their own <g>, on the guide color.
+
+    sheets, from geometry.export_layout.pack_export_layout, replaces the
+    fur-type boxes: each sheet is one <g id="sheet-N"> holding its frame and
+    its pieces' own groups, so a whole sheet drags onto the laser bed at once
+    and is exactly the bed's size. Its label is outside that group, since it
+    sits above the frame and would make the group taller than the bed.
     """
     all_points = []
     for p in pieces:
@@ -108,7 +116,7 @@ def build_svg(pieces, margin_mm=10.0):
     # cut_line_mm, keyed by first-seen order.
     group_mm_points = {}
     group_order = []
-    for p in pieces:
+    for p in pieces if sheets is None else ():
         key = p.get("fur_type") or ""
         if not key:
             continue
@@ -133,6 +141,10 @@ def build_svg(pieces, margin_mm=10.0):
         group_boxes_mm[key] = box
         all_points.append((box[0], box[1]))
         all_points.append((box[2], box[3]))
+
+    for sheet in sheets or ():
+        x0, y0, x1, y1 = sheet["rect_mm"]
+        all_points += [(x0, y0), (x1, y1 + SHEET_LABEL_GAP_MM + 1.6 * GROUP_LABEL_FONT_MM)]
 
     if not all_points:
         min_x = min_y = 0.0
@@ -182,6 +194,16 @@ def build_svg(pieces, margin_mm=10.0):
             )
         lines.append("</g>")
 
+    if sheets:
+        lines.append('<g id="sheet-labels">')
+        for sheet in sheets:
+            x, y = to_svg((sheet["rect_mm"][0], sheet["rect_mm"][3] + SHEET_LABEL_GAP_MM))
+            lines.append(
+                _text_path(stroke_font.layout_straight(sheet["label"], x, y, GROUP_LABEL_FONT_MM), LAYER_COLORS["guide"])
+            )
+        lines.append("</g>")
+
+    piece_groups = []
     for piece_idx, p in enumerate(pieces):
         parts = []
         cut_line_mm = p.get("cut_line_mm")
@@ -251,9 +273,22 @@ def build_svg(pieces, margin_mm=10.0):
                 strokes = stroke_font.layout_on_path(seam_label["text"], path_pts, SEAM_LABEL_FONT_MM, underline=True)
             parts.append(_text_path(strokes, LAYER_COLORS["mark"]))
 
-        lines.append(
+        piece_groups.append(
             f'<g id="piece-{piece_idx}" data-name="{_xml_attr_escape(p["name"])}">' + "".join(parts) + "</g>"
         )
+
+    if sheets is None:
+        lines += piece_groups
+    for sheet_idx, sheet in enumerate(sheets or ()):
+        x0, y0, x1, y1 = sheet["rect_mm"]
+        left, top = to_svg((x0, y1))
+        lines.append(
+            f'<g id="sheet-{sheet_idx}" data-fur-type="{_xml_attr_escape(sheet["fur_type"])}">'
+            f'<rect x="{left:.4f}" y="{top:.4f}" width="{x1 - x0:.4f}" height="{y1 - y0:.4f}" '
+            f'fill="none" stroke="{LAYER_COLORS["guide"]}" stroke-width="0.4" stroke-dasharray="3,2" />'
+        )
+        lines += [piece_groups[i] for i in sheet["pieces"]]
+        lines.append("</g>")
 
     lines.append("</svg>")
     return "\n".join(lines)

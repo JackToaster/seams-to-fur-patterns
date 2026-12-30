@@ -36,15 +36,16 @@ class SEAMS_TO_FUR_OT_export_svg(Operator, ExportHelper):
         return obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
-        pieces = export_common.pieces_for_export(self, context)
-        if pieces is None:
+        gathered = export_common.pieces_for_export(self, context)
+        if gathered is None:
             return {"CANCELLED"}
+        pieces, sheets = gathered
 
-        svg_doc = svg_export.build_svg(pieces)
+        svg_doc = svg_export.build_svg(pieces, sheets=sheets)
         with open(self.filepath, "w") as f:
             f.write(svg_doc)
 
-        self.report({"INFO"}, f"Exported {len(pieces)} piece(s) to {self.filepath}")
+        self.report({"INFO"}, export_common.export_summary(pieces, sheets, self.filepath))
         return {"FINISHED"}
 
 

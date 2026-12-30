@@ -8,6 +8,7 @@ import math
 
 from mathutils import Vector
 
+from ..export import notch as notch_geom
 from ..fur_colors import nearest_swatch_name
 from ..geometry import block_arrow, boundary, export_layout, polygon_offset, simplify, text_fit
 from ..geometry.flat_map import FlatMap
@@ -439,9 +440,11 @@ def export_blocker(context, mesh_obj):
 
 
 def pieces_for_export(operator, context):
-    """The shared part of every export operator: gathers the active mesh's
-    pieces, reporting whatever is wrong through operator. Returns None if
-    nothing should be written."""
+    """The shared part of every export operator: gathers and lays out the
+    active mesh's pieces, reporting whatever is wrong through operator.
+    Returns (pieces, sheets) - sheets is None unless the mesh is set to pack
+    (see export_layout.pack_export_layout) - or None if nothing should be
+    written."""
     mesh_obj = target.resolve_mesh_obj(context)
     try:
         mm_scale = blender_units_to_mm(context)
@@ -462,9 +465,52 @@ def pieces_for_export(operator, context):
     if not pieces:
         operator.report({"ERROR"}, "No flattened pieces to export - run Flatten All first")
         return None
+    sheets = None
+    if mesh_obj.seams_to_fur_pack:
+        # Seconds, for a few dozen pieces.
+        if context.window is not None:
+            context.window.cursor_set("WAIT")
+        try:
+            pieces, sheets = _pack(mesh_obj, pieces, warnings)
+        finally:
+            if context.window is not None:
+                context.window.cursor_set("DEFAULT")
     for warning in warnings:
         operator.report({"WARNING"}, warning)
-    return pieces
+    return pieces, sheets
+
+
+def _pack(mesh_obj, pieces, warnings):
+    width_in, height_in = mesh_obj.seams_to_fur_sheet_width_in, mesh_obj.seams_to_fur_sheet_height_in
+    pieces, sheets = export_layout.pack_export_layout(
+        pieces,
+        width_in * 25.4,
+        height_in * 25.4,
+        mesh_obj.seams_to_fur_pack_spacing_mm,
+        math.degrees(mesh_obj.seams_to_fur_pack_rotation),
+        slits_of=lambda p: [
+            notch_geom.notch_slit(n["point_mm"], n["perp"], p["boundary_mm"], p["cut_line_mm"]) for n in p["notches_mm"]
+        ],
+    )
+    for piece in pieces:
+        # The title is always drawn level, so it has to fit the width the
+        # piece ended up with, or it would run onto a close neighbor.
+        xs = [x for x, _y in piece["boundary_mm"]]
+        piece["label_font_size_mm"] = text_fit.fit_font_size(
+            piece["label_text"], (max(xs) - min(xs)) * LABEL_WIDTH_FRACTION, LABEL_MAX_FONT_MM, LABEL_MIN_FONT_MM
+        )
+    oversize = [pieces[i]["name"] for sheet in sheets if sheet["oversize"] for i in sheet["pieces"]]
+    if oversize:
+        warnings.append(
+            f"Too big for a {width_in:g} x {height_in:g} in sheet: {_quoted(oversize)}. "
+            f"Exported in a frame of its own size"
+        )
+    return pieces, sheets
+
+
+def export_summary(pieces, sheets, filepath):
+    where = f" on {len(sheets)} sheet(s)" if sheets else ""
+    return f"Exported {len(pieces)} piece(s){where} to {filepath}"
 
 
 def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_override_mm=None, warnings=None):

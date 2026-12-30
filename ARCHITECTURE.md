@@ -178,9 +178,14 @@ a Python `set` of BMesh elements where order can affect the result.
     seam-allowance offset.
   - `block_arrow.py`, `text_fit.py` - fit the grain arrow into a piece's
     largest open run of space, and size/format its label text.
-  - `export_layout.py` - the export's own mm-space layout: rows grouped by
-    fur type (color + length). Unrelated to `layout.py`'s viewport
-    placement, which exports ignore.
+  - `export_layout.py` - the export's own mm-space layout: packed sheets per
+    fur type (color + length), or loose rows with packing off. Unrelated to
+    `layout.py`'s viewport placement, which exports ignore.
+  - `packing.py` - the packer behind those sheets. Works on the real outlines:
+    each is rasterized (rounding outward), an FFT correlation finds every
+    free position at once, and pieces are placed greedily. Several orders and
+    directions are tried on a coarse grid, the best redone on a fine one and
+    slid together to the exact spacing. Deterministic.
   - `obj_io.py` - minimal OBJ read/write for the BFF subprocess round trip.
 
 - **`backends/bff.py`** - subprocess wrapper around the locally built
@@ -230,7 +235,8 @@ a Python `set` of BMesh elements where order can affect the result.
     nearest fabric swatch name) - both exporters consume this, so SVG and
     DXF can never disagree about what a piece's data actually is. It reads
     the last-baked flat objects and never re-flattens. A piece with a grain
-    direction is rotated so the nap points straight down the sheet; the
+    direction is rotated so the nap points straight down the sheet (packing
+    may then lean it by up to `seams_to_fur_pack_rotation`); the
     export's default seam allowance applies only to pieces whose own
     `offset_mm` is 0. Cut lines are always computed here, never read from
     the viewport's cut-line object. Pieces under 100 mm² are dropped as
@@ -245,8 +251,9 @@ a Python `set` of BMesh elements where order can affect the result.
   - `svg.py` - laid out for LightBurn, which assigns cut layers by exact
     stroke color and ignores SVG layers: black for cut lines and notch
     slits, blue for sew lines, red for the grain arrow and text, gray for
-    the fur-type group boxes. Each piece is one `<g>`, so it drags as a
-    unit. A piece with no seam allowance has its outline drawn as the cut
+    sheet frames (or fur-type boxes). Each piece is one `<g>`, so it drags as
+    a unit, and each packed sheet is a `<g>` of its frame and pieces that is
+    exactly the sheet's size (its label is outside the group). A piece with no seam allowance has its outline drawn as the cut
     line.
   - `stroke_font.py` - single-stroke vector lettering for the SVG, since
     LightBurn doesn't import SVG text faithfully. Seam-partner numbers are
@@ -255,7 +262,7 @@ a Python `set` of BMesh elements where order can affect the result.
     the cut line (or 3 mm outward if there is none).
   - `dxf.py` - a minimal hand-written ASCII DXF R12 writer (no `ezdxf`
     dependency, same reasoning as `polygon_offset.py`) with
-    `SEWLINE`/`CUTLINE`/`GRAINLINE`/`NOTCHES`/`LABELS` layers, following
+    `SEWLINE`/`CUTLINE`/`GRAINLINE`/`NOTCHES`/`LABELS`/`SHEETS` layers, following
     the AAMA/ASTM garment-industry convention of organizing layers by
     *purpose*, not per piece. Text is real `TEXT` entities. Seam-partner
     labels and group boxes are SVG-only.
@@ -322,9 +329,9 @@ the thread-pool test drives the flatten stages directly.
   enabled axis of the first Mirror modifier only.
 - **Units** - export supports metric or unitless scenes and refuses imperial
   ones, rather than risk a wrong-scale pattern.
-- **Nesting** - `geometry/layout.py` avoids overlap, nothing more; a real
-  bin-packing optimizer for material-usage efficiency is out of scope for
-  now.
+- **Packing** - greedy, so good but not optimal, and it blocks Blender while
+  it runs (seconds for a few dozen pieces of one fur type). It only applies to
+  exports; `geometry/layout.py`'s viewport placement just avoids overlap.
 - **Per-edge seam allowance** - `SeamsToFurEdgeAllowance` exists as a
   reserved, currently-unused PropertyGroup; only the simpler uniform
   per-piece `offset_mm` is wired up.

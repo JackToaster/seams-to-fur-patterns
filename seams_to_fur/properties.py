@@ -4,6 +4,7 @@
 """
 
 import contextlib
+import math
 
 import bpy
 from bpy.props import (
@@ -317,9 +318,56 @@ def register():
         ],
         default="GRID",
     )
+    bpy.types.Object.seams_to_fur_pack = BoolProperty(
+        name="Pack into Sheets",
+        description=(
+            "Export the pieces packed closely into sheets of a fixed size, separate ones for "
+            "each fur color and length. Off: loose rows, to arrange by hand"
+        ),
+        default=True,
+    )
+    bpy.types.Object.seams_to_fur_sheet_width_in = FloatProperty(
+        name="Sheet Width (in)",
+        description="Width of a sheet, e.g. the laser bed. The fur's nap runs along the height",
+        default=34.0,
+        min=1.0,
+        soft_max=120.0,
+        precision=2,
+    )
+    bpy.types.Object.seams_to_fur_sheet_height_in = FloatProperty(
+        name="Sheet Height (in)",
+        description="Height of a sheet, e.g. the laser bed. The fur's nap runs down it",
+        default=21.0,
+        min=1.0,
+        soft_max=120.0,
+        precision=2,
+    )
+    bpy.types.Object.seams_to_fur_pack_spacing_mm = FloatProperty(
+        name="Spacing (mm)",
+        description="Smallest gap between the cut lines of two packed pieces",
+        default=2.0,
+        min=0.0,
+        soft_max=25.0,
+    )
+    bpy.types.Object.seams_to_fur_pack_rotation = FloatProperty(
+        name="Max Rotation",
+        description=(
+            "How far a packed piece may be turned away from its grain direction, either way, "
+            "to fit closer. Pieces without a grain direction can also be turned by 90 or 180 degrees"
+        ),
+        subtype="ANGLE",
+        default=math.radians(10.0),
+        min=0.0,
+        max=math.radians(45.0),
+    )
 
 
 def unregister():
+    del bpy.types.Object.seams_to_fur_pack_rotation
+    del bpy.types.Object.seams_to_fur_pack_spacing_mm
+    del bpy.types.Object.seams_to_fur_sheet_height_in
+    del bpy.types.Object.seams_to_fur_sheet_width_in
+    del bpy.types.Object.seams_to_fur_pack
     del bpy.types.Object.seams_to_fur_placement_mode
     del bpy.types.Object.seams_to_fur_show_fur_colors
     del bpy.types.Object.seams_to_fur_auto_color

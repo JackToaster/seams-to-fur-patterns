@@ -13,6 +13,8 @@ with plain pytest, matching this project's other geometry modules.
 
 import math
 
+from . import packing
+
 # A reasonable default: about the width of a common wide-format
 # plotter/fabric roll (~36in). Not user-configurable today - nothing in
 # this project's scope has asked for that yet.
@@ -23,6 +25,11 @@ MARGIN_MM = 15.0
 # individual pieces) so a group boundary reads as a real break at a
 # glance, not just another row wrap.
 GROUP_MARGIN_MM = 40.0
+
+# Packed layout: empty space between neighboring sheets.
+SHEET_GAP_MM = 40.0
+# Leaning a piece off its grain has to bring it this much closer per degree.
+LEAN_COST_MM_PER_DEG = 0.5
 
 
 def _bbox(points):
@@ -190,3 +197,89 @@ def regenerate_export_layout(
         shelf_height = max(shelf_height, height)
 
     return ordered
+
+
+def _turn_angles(piece, max_rotation_deg):
+    """The angles (radians) a piece may be packed at, and packing's reluctance
+    to use each. A
+    piece with a grain direction already lies nap-down and may only lean
+    max_rotation_deg off that; one without can also go on its side or
+    upside down."""
+    leans = [0.0]
+    if max_rotation_deg > 0.0:
+        leans += [sign * max_rotation_deg * part for part in (0.5, 1.0) for sign in (1, -1)]
+    quarters = (0.0,) if piece.get("grainline_mm") else (0.0, 90.0, 180.0, 270.0)
+    turns = [(math.radians(quarter + lean), abs(lean) * LEAN_COST_MM_PER_DEG) for quarter in quarters for lean in leans]
+    return tuple(zip(*turns))
+
+
+def _shape(piece, max_rotation_deg, slits):
+    polygons = [piece["boundary_mm"]]
+    if piece.get("cut_line_mm"):
+        polygons.append(piece["cut_line_mm"])
+    lines = [point for slit in slits for point in slit]
+    return packing.Shape(polygons, lines, *_turn_angles(piece, max_rotation_deg))
+
+
+def _sheet_label(fur_type, number, count, oversize):
+    parts = [fur_type] if fur_type else []
+    parts.append(f"sheet {number} of {count}")
+    if oversize:
+        parts.append("too big for the sheet")
+    return " - ".join(parts)
+
+
+def pack_export_layout(pieces, width_mm, height_mm, spacing_mm, max_rotation_deg, slits_of=lambda piece: ()):
+    """Packs each fur type into its own sheets of width_mm x height_mm (a
+    laser bed, say), pieces at least spacing_mm apart and turned by up to
+    max_rotation_deg. slits_of(piece) gives the (start, end) of each notch
+    slit: without a seam allowance those are cut outward from the outline,
+    and would nick a close neighbor if they weren't kept clear too.
+
+    Returns (pieces, sheets). Pieces are moved in place, and come back
+    ordered by sheet. Each sheet is a dict: rect_mm (min x, min y, max x,
+    max y), fur_type, number and count (1-based, within its fur type), pieces
+    (the indices into the returned pieces), label, and oversize - True for a piece
+    larger than a sheet, which gets a frame of its own size. Fur types are
+    stacked top to bottom, the sheets of one in a row."""
+    groups = {}
+    for piece in sorted(pieces, key=lambda p: (p.get("fur_type") or "", p["name"])):
+        groups.setdefault(piece.get("fur_type") or "", []).append(piece)
+
+    ordered, sheets = [], []
+    top = 0.0
+    for fur_type, group in groups.items():
+        placements = packing.pack([_shape(p, max_rotation_deg, slits_of(p)) for p in group], width_mm, height_mm, spacing_mm)
+        by_sheet = {}
+        for piece, placement in zip(group, placements):
+            rotate_piece_geometry(piece, placement.angle, (0.0, 0.0))
+            _translate_piece_geometry(piece, placement.dx, placement.dy)
+            key = (0, placement.sheet) if placement.sheet is not None else (1, len(by_sheet))
+            by_sheet.setdefault(key, []).append(piece)
+
+        row = []
+        for (oversize, _), members in sorted(by_sheet.items(), key=lambda item: item[0]):
+            width, height = width_mm, height_mm
+            if oversize:
+                _min_x, _min_y, width, height = _piece_bbox(members[0])
+            row.append((bool(oversize), width, height, members))
+        row_height = max(height for _o, _w, height, _m in row)
+        x, bottom = 0.0, top - row_height
+        for number, (oversize, width, height, members) in enumerate(row, 1):
+            for piece in members:
+                _translate_piece_geometry(piece, x, bottom)
+            sheets.append(
+                {
+                    "rect_mm": (x, bottom, x + width, bottom + height),
+                    "fur_type": fur_type,
+                    "number": number,
+                    "count": len(row),
+                    "pieces": list(range(len(ordered), len(ordered) + len(members))),
+                    "oversize": oversize,
+                    "label": _sheet_label(fur_type, number, len(row), oversize),
+                }
+            )
+            ordered += members
+            x += width + SHEET_GAP_MM
+        top = bottom - SHEET_GAP_MM
+    return ordered, sheets

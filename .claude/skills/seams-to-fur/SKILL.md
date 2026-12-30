@@ -122,21 +122,28 @@ stroke color**, imports `<g>` as draggable groups, and can't import
 `<text>`/`<textPath>`. So `export/svg.py` emits:
 
 - One `<g id="piece-N">` per piece holding *all* its elements (drags as a
-  unit); fur-type group boxes in a separate `<g id="fur-type-groups">`.
+  unit), nested in one `<g id="sheet-N">` per packed sheet (frame + pieces,
+  exactly the sheet's size). With packing off: flat, with fur-type group boxes
+  in a separate `<g id="fur-type-groups">`.
 - Palette colors: `#000000` (00) cut line + notch slits, `#0000FF` (01) sew
-  line, `#FF0000` (02) grain arrow + all text, `#808080` (16) group boxes
+  line, `#FF0000` (02) grain arrow + all text, `#808080` (16) sheet frames
   (user disables output). A piece with no allowance draws its outline black.
 - Text as single-stroke vector paths (`export/stroke_font.py`, uppercase,
   distinct 6/9, slashed 0). Seam-partner numbers always read upright and
   are underlined.
 - Notches = slits from the sew line out to the cut line (`export/notch.py`),
   cut in the same pass.
-- Layout: pieces rotated so grain points straight down (true nap kept),
-  grouped into rows by fur type (color + length), corners sharper than 60
-  degrees beveled ("mitred") on the seam allowance. Real nesting is manual.
+- Layout: pieces rotated so grain points straight down (true nap kept), then
+  packed into sheets per fur type (color + length). Settings are properties of
+  the mesh object: `seams_to_fur_pack` (True), `seams_to_fur_sheet_width_in`
+  (34), `seams_to_fur_sheet_height_in` (21), `seams_to_fur_pack_spacing_mm`
+  (2, between cut lines), `seams_to_fur_pack_rotation` (radians; 10 degrees
+  off the grain). Pieces without a grain direction may also be turned by 90/180.
+  One too big for a sheet is exported in its own frame, with a warning. Corners
+  sharper than 60 degrees are beveled on the seam allowance.
 
 DXF (`export/dxf.py`) uses AAMA-style layers SEWLINE/CUTLINE/GRAINLINE/
-NOTCHES/LABELS with real TEXT entities.
+NOTCHES/LABELS/SHEETS with real TEXT entities.
 
 Verify SVG output visually with **headless Chromium**
 (`chromium --headless --disable-gpu --no-sandbox --screenshot=out.png

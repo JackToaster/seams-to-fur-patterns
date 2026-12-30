@@ -21,6 +21,7 @@ Layers follow the AAMA/ASTM garment-industry DXF convention, organized by
   NOTCHES   - piece-to-piece alignment slits, cut from the sew line out
               to the seam-allowance cut line (see export/notch)
   LABELS    - piece number / fur length / fabric swatch text
+  SHEETS    - frame and label of each packed sheet (layout aid, not cut)
 """
 
 from . import notch as notch_geom
@@ -33,6 +34,7 @@ _LAYERS = (
     ("GRAINLINE", 5),
     ("NOTCHES", 3),
     ("LABELS", 7),
+    ("SHEETS", 8),
 )
 
 
@@ -106,10 +108,14 @@ def _text_entity(layer, x, y, height, text):
     )
 
 
-def build_dxf(pieces):
+def build_dxf(pieces, sheets=None):
     """pieces: same piece-dict shape build_svg (export/svg.py) takes - see
-    its docstring. Returns a DXF document string."""
+    its docstring - and the same sheets. Returns a DXF document string."""
     entities = []
+    for sheet in sheets or []:
+        x0, y0, x1, y1 = sheet["rect_mm"]
+        entities.append(_polyline_entity("SHEETS", [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True))
+        entities.append(_text_entity("SHEETS", x0, y1 + 4.0, 6.0, sheet["label"]))
     for p in pieces:
         entities.append(_polyline_entity("SEWLINE", p["boundary_mm"], closed=True))
 

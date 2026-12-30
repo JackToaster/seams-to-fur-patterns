@@ -38,15 +38,16 @@ class SEAMS_TO_FUR_OT_export_dxf(Operator, ExportHelper):
         return obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
-        pieces = export_common.pieces_for_export(self, context)
-        if pieces is None:
+        gathered = export_common.pieces_for_export(self, context)
+        if gathered is None:
             return {"CANCELLED"}
+        pieces, sheets = gathered
 
-        dxf_doc = dxf_export.build_dxf(pieces)
+        dxf_doc = dxf_export.build_dxf(pieces, sheets=sheets)
         with open(self.filepath, "w") as f:
             f.write(dxf_doc)
 
-        self.report({"INFO"}, f"Exported {len(pieces)} piece(s) to {self.filepath}")
+        self.report({"INFO"}, export_common.export_summary(pieces, sheets, self.filepath))
         return {"FINISHED"}
 
 

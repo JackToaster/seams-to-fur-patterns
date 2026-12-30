@@ -36,8 +36,12 @@ put together.
   on the actual pieces.
 - **Piece-to-piece alignment notches**, computed from which pieces
   actually share a sewn seam.
+- **Packing** — pieces are nested by their real shape into sheets the size of
+  your laser bed (34 x 21 in unless you change it), separate ones per fur
+  color and length. Spacing and how far a piece may lean off its grain are
+  adjustable (2 mm and 10° by default).
 - **Export**: SVG and DXF (`SEWLINE`/`CUTLINE`/`GRAINLINE`/`NOTCHES`/
-  `LABELS` layers), both at correct real-world millimetre scale.
+  `LABELS`/`SHEETS` layers), both at correct real-world millimetre scale.
 
 ## Basic workflow
 
@@ -52,7 +56,8 @@ put together.
    see it.
 5. Switch the **3D Preview** to **Distortion** to check for pieces that are stretching past
    the fabric's realistic limit and may need an extra seam.
-6. **Export Sewing Pattern (SVG)** or **(DXF)**.
+6. Set the sheet size under **Pack into Sheets**, then **Export Sewing
+   Pattern (SVG)** or **(DXF)**.
 
 ## Example project
 

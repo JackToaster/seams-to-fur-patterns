@@ -336,6 +336,69 @@ def test_dxf_polyline_vertex_count_roundtrip():
     assert segment.count("0\nVERTEX\n") == len(boundary)
 
 
+def _export(suffix, build_op):
+    import os
+    import tempfile
+
+    path = os.path.join(tempfile.mkdtemp(), "out" + suffix)
+    assert build_op(filepath=path) == {"FINISHED"}
+    with open(path) as f:
+        return f.read()
+
+
+def _frames(svg_doc):
+    import re
+
+    return [
+        (float(w), float(h))
+        for w, h in re.findall(r'<g id="sheet-\d+"[^>]*><rect [^>]*? width="([\d.]+)" height="([\d.]+)"', svg_doc)
+    ]
+
+
+@test("export: packs into 34 x 21 in sheets by default, one set per fur type; the size is adjustable")
+def test_export_packs_into_sheets():
+    _clean_scene()
+    mesh_obj = _cube_with_seam_loop()
+    mesh_obj.scale = (0.1, 0.1, 0.1)
+    bpy.context.view_layer.update()
+    assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
+
+    one = _export(".svg", bpy.ops.seams_to_fur.export_svg)
+    assert _frames(one) == [(863.6, 533.4)], _frames(one)
+
+    mesh_obj.seams_to_fur_pieces[0].fur_length = 0.0508
+    two = _export(".svg", bpy.ops.seams_to_fur.export_svg)
+    assert _frames(two) == [(863.6, 533.4)] * 2, "different fur lengths must not share a sheet"
+
+    mesh_obj.seams_to_fur_sheet_width_in = 40.0
+    mesh_obj.seams_to_fur_sheet_height_in = 30.0
+    resized = _export(".svg", bpy.ops.seams_to_fur.export_svg)
+    assert _frames(resized) == [(1016.0, 762.0)] * 2, _frames(resized)
+    dxf = _export(".dxf", bpy.ops.seams_to_fur.export_dxf)
+    assert dxf.count("0\nPOLYLINE\n8\nSHEETS\n") == 2
+
+
+@test("export: a piece bigger than a sheet is still exported, in its own frame")
+def test_export_oversize_piece():
+    _clean_scene()
+    _flat_plane_with_piece()  # 2 x 2 m
+    svg_doc = _export(".svg", bpy.ops.seams_to_fur.export_svg)
+    (width, height), = _frames(svg_doc)
+    # Flattening may leave the square at any angle.
+    assert 1999.0 < width < 2830.0 and 1999.0 < height < 2830.0, (width, height)
+    assert '<g id="piece-0"' in svg_doc
+
+
+@test("export: packing can be turned off for the loose rows")
+def test_export_without_packing():
+    _clean_scene()
+    mesh_obj = _cube_with_seam_loop()
+    mesh_obj.seams_to_fur_pack = False
+    svg_doc = _export(".svg", bpy.ops.seams_to_fur.export_svg)
+    assert not _frames(svg_doc) and '<g id="fur-type-groups">' in svg_doc
+    assert "\n8\nSHEETS\n" not in _export(".dxf", bpy.ops.seams_to_fur.export_dxf)
+
+
 def run_all():
     bpy.ops.preferences.addon_enable(module=ADDON_MODULE)
 
