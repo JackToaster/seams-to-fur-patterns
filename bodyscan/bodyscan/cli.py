@@ -35,6 +35,8 @@ def main(argv=None):
     v.add_argument("--lead", type=float, default=10.0, help="seconds to get into place")
     v.add_argument("--hold", type=float, default=2.0)
     v.add_argument("--turn", type=float, default=6.0, help="seconds to turn to the next stop")
+    v.add_argument("--no-voice", action="store_true", help="tones only, no spoken cues")
+    v.add_argument("--fullscreen", action="store_true")
     v.add_argument("--seconds", type=float, default=0.0, help="close by itself after this long (0 = never)")
 
     c = sub.add_parser("capture", help="record an RGB-D sequence from the Orbbec camera")
@@ -78,7 +80,7 @@ def main(argv=None):
         from .view import view
 
         view(rotate=a.rotate, preset=a.preset or None, snapshots=a.snapshots, seconds=a.seconds, name=a.name, head=a.head,
-             stops=a.stops, lead=a.lead, hold=a.hold, turn=a.turn)
+             stops=a.stops, lead=a.lead, hold=a.hold, turn=a.turn, voice=not a.no_voice, fullscreen=a.fullscreen)
     if a.cmd == "reconstruct-stops":
         from .stops import reconstruct_stops
 

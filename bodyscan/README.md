@@ -59,17 +59,37 @@ Anny's cache (~1 min). Images are never uploaded.
 .venv/bin/bodyscan chart out/alex                                     # see "Checking against a tape"
 ```
 
+The window says what to do next at every step, so this is mostly for reference.
+
 **Setting up.** Mount the camera sideways (portrait), level, about 1.1 m up, with the person's
-mark about 1.3 m away. Head and feet should sit inside the yellow lines, with floor visible
-around the feet. `r` rotates the picture if it isn't upright, `m` switches between colour and
-depth, `s` saves a snapshot.
+mark about 1.3 m away. The list on the right checks this live: camera level, floor visible,
+distance, head and feet in view (with room for the feet to come round as you turn), depth coverage.
+A red cross comes with what to change. `r` rotates the picture if it isn't upright.
 
-**Recording.** Don't move the camera between the two steps:
+**Recording.** Don't move the camera between the two steps; the window warns if it moved.
 
-1. `b`, then leave the frame: records the empty room after a 10 s countdown.
-2. `space`, then stand on the mark facing the camera. At each high tone hold still for 2 s; at
-   each low tone turn about 45° to **your left**. A long low tone means done. `--lead`, `--hold`,
-   `--turn` and `--stops` change the timing. Wait for "saved" before closing the window.
+1. `b`, then leave the picture: records the empty room after a 10 s countdown.
+2. `space`, then stand on the mark facing the camera. The countdown waits up to 15 s for you to be
+   in place. At each high tone hold still for 2 s; at each low tone turn about 45° to **your left**.
+   The screen shows which way to face, and a voice says it if `espeak-ng`, `espeak` or `spd-say` is
+   installed. A long low tone means done.
+3. Stay there until each stop has been checked for movement, missing frames, framing and depth gaps.
+   If any look bad, `d` records only those again and saves a second, complete scan with the good
+   stops kept. The first one stays on disk; use the later one.
+
+`space` again records another scan with the same empty room. Closing the window waits for saving.
+
+| Key | | Key | |
+|---|---|---|---|
+| `b` | record the empty room | `h` | switch between body and head close-up |
+| `space` | scan, or stop a recording | `v` | voice on or off |
+| `d` | redo the bad stops | `m` | blended, colour or depth picture |
+| `n` | name the next scans | `s` | save a snapshot |
+| `r` | rotate the picture | `f` | full screen |
+| `q` | quit | `esc` | stop a recording, otherwise quit |
+
+`--lead`, `--hold`, `--turn` and `--stops` change the timing, `--no-voice` leaves only the tones, and
+`--fullscreen` starts that way.
 
 Clothing and arm pose are as for the orbit below. Shorts add to the hip girth. The angles don't have
 to be exact, and small pose changes between stops are fine.
@@ -78,7 +98,7 @@ to be exact, and small pose changes between stops are fine.
 crown, so its neck girth in particular is unreliable. A close-up fixes that:
 
 ```fish
-.venv/bin/bodyscan view --head                                        # same keys and tones
+.venv/bin/bodyscan view --head                                        # or press h
 .venv/bin/bodyscan reconstruct-stops scans/alex-<time> out/alex --head scans/head-<time>
 ```
 
