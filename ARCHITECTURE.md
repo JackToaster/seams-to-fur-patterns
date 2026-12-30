@@ -2,7 +2,8 @@
 
 This is a Blender 5.x extension (`seams_to_fur/`), a plain Python add-on
 package with a `blender_manifest.toml`. Nothing here needs a build step
-beyond zipping the package (`blender --command extension build`).
+beyond zipping the package (`blender --command extension build`), apart
+from the external BFF binary (see "Known rough edges").
 
 ## Pipeline overview
 
@@ -24,17 +25,45 @@ geometry/layout.py      — non-overlapping shelf placement for freshly-baked
                           pieces (not a real nesting optimizer)
         │
         ▼
-One flat mesh Object per piece, real-world mm scale, in a per-source-mesh
+One flat mesh Object per piece, in scene units (mm only at export), in a per-source-mesh
 Collection — this is the thing everything else (color, grain, fur, export)
 attaches itself to via the piece's stable uuid.
 ```
 
-Flattening is a plain, blocking operator (`seams_to_fur.flatten_all` /
-`.flatten_piece`) — BFF runs as an external subprocess with real latency,
-so there's no live/interactive flattening. `seams_to_fur.flatten_all` on the
-example mesh used throughout development (`hood.001`, ~27 pieces) takes
-roughly 45 seconds; that cost is why `geometry/island_cache.py` exists (see
-below) — nothing outside an actual re-bake should ever pay it again.
+Flattening is an explicit operator, never live, and runs in three stages
+(`operators/flatten.py`):
+
+1. **`_flatten_prepare`** (main thread) - `compute_islands` cuts the mesh and
+   reconciles the piece list, then each dirty piece is validated and split
+   into plain vertex/face lists.
+2. **`_flatten_run_one`** (one call per piece, no bpy/bmesh access) - the BFF
+   subprocess, then a uniform rescale so the flat area equals the 3D area,
+   boundary-loop ordering, and matching BFF's output vertices back to their
+   original 3D positions.
+3. **`_flatten_finish`** (main thread) - layout, flat objects, cut lines, and
+   clearing the dirty flags. Anything can happen while stage 2 runs in the
+   background, so it looks the mesh up again (undo replaces every object) and
+   leaves pieces dirty if the mesh or seams changed in the meantime.
+
+Cutting happens in the mesh's local space, and every stored position
+(`sample_point`, grain, seam partners, `seams_to_fur_orig_co`) is local. The
+object's scale is applied to a copy of each island just before BFF, and
+wherever a real-world size matters (thickness, areas) - see `_scale_matrix`.
+A flat piece's vertices are centered on its own origin, so its position is
+entirely in the object's transform and survives a re-bake.
+
+With a UI, `seams_to_fur.flatten_all` runs stage 2 on a thread pool (up to 8
+workers) and waits in a modal timer, so Blender stays responsive and Esc
+cancels. Stage 1 still blocks, because it works on live bmesh data. Without
+an event loop (`blender --background`, so also the test suite) every stage
+runs synchronously. `flatten_piece` and `reset_placement` are always
+synchronous.
+
+`flatten_all` always re-cuts, but only sends pieces marked `flatten_dirty` to
+BFF. Run synchronously, the example mesh used throughout development
+(`hood.001`, ~27 pieces) takes roughly 45 seconds. That cost is why
+`geometry/island_cache.py` exists (see below), and why previews and color
+syncs avoid a re-cut unless something the cut depends on changed.
 
 ## Data model
 
@@ -45,14 +74,34 @@ system reads from:
 | Field | Purpose |
 |---|---|
 | `uuid` | Stable identity across re-bakes (see below) - everything else keys off this, not `piece_id` or list index. |
-| `piece_id` | The island id from the *current* bake - matches a face attribute on the cut mesh; not stable across bakes. |
+| `piece_id` | The island id from the *current* cut - matches the in-memory `face_island` mapping `compute_islands` returns; not stable across cuts. |
 | `name`, `offset_mm` | User-facing name and seam-allowance offset. |
-| `flattened_object`, `cut_line_object` | Back-references (object names) to the generated flat piece and its offset cut-line curve. |
+| `flatten_dirty`, `island_hash`, `baked_island_hash` | Whether the piece needs a re-bake, plus fingerprints of its latest cut geometry and of the geometry it was last baked from (see below). |
+| `error_message` | Why the last flatten of this piece failed, shown in the panel; empty on success. |
+| `flat_object`, `cut_line` | Pointers to the generated flat piece and its offset cut-line curve. Read them through `links.flat_object`/`links.cut_line`. |
+| `flattened_object`, `cut_line_object` | The names of those two objects, read-only, for scripts. |
 | `color` | Per-piece color, RGBA. |
 | `grain_direction`, `grain_anchor`, `has_grain_direction` | Local-space (on the *curved* source mesh) tangent direction + the surface point it was set from. |
 | `fur_length` | Per-piece fur/hair length. |
 | `sample_point` | A stable 3D reference point for this island, used only for identity-matching across re-bakes. |
 | `seam_partners` | Which *other* pieces this one shares a sewn boundary with, and the actual 3D points along each shared run - see "Notches" below. |
+
+A few settings live on the source object itself rather than per piece:
+`seams_to_fur_thickness_mm` (shells the surface outward along its normals by
+the full amount before cutting), `seams_to_fur_placement_mode` (grid, or each
+piece at its original 3D position), `seams_to_fur_auto_color`,
+`seams_to_fur_grain_mirror_edit`, the active piece index, and
+`seams_to_fur_cut_signature` (what the last cut was made from).
+
+**Links.** `operators/links.py` owns how things find each other: objects by
+pointer (seam curve, generated object or per-mesh collection → source mesh),
+pieces by UUID. Never look anything up by name - names are only labels. A
+pointer keeps a deleted object alive in `bpy.data`, so the lookups also check
+that it is still in a scene. Files from before this stored names;
+`links.migrate` converts them on load and before every cut. A duplicated
+mesh starts out sharing its original's UUIDs, and gets its own at its next
+cut (`ensure_own_identity`). Generated objects of pieces that no longer exist
+are deleted after each cut (`remove_orphans`).
 
 **Piece identity across re-bakes.** Island face indices are *not* stable
 (a generative modifier like Subdivision Surface changes them), so identity
@@ -62,41 +111,74 @@ UUID (and therefore color/grain/fur_length/offset) forward. This is a
 greedy nearest-match, not a globally optimal assignment - good enough for
 incremental seam edits, not guaranteed correct after a drastic reshape.
 
+**Dirty tracking.** Anything that re-cuts the mesh (a preview as well as a
+flatten) re-syncs the piece list, so a recompute alone can't mean "dirty".
+`sync_piece_settings` hashes each island's rounded vertex positions and marks
+the piece dirty only if that differs from `baked_island_hash`. Drawing,
+mirroring or refreshing a seam also marks every piece dirty directly. The
+flags are only as current as the last cut, so export also compares
+`seams_to_fur_cut_signature` with the current signature, and refuses to export
+if either says a piece is outdated or if a piece failed to flatten. This
+relies on the cutter being deterministic: identical input must give identical
+geometry, so never iterate a Python `set` of BMesh elements where order can
+affect the result.
+
 ## Module map
 
 - **`geometry/`** - pure(ish) mesh algorithms, kept as bpy-light as
-  practical so the non-Blender-specific parts (`boundary.py`,
-  `polygon_offset.py`) are plain-`pytest`-testable (`tests/unit/`).
+  practical so the non-Blender-specific parts (`boundary.py`, `layout.py`,
+  `polygon_offset.py`, `simplify.py`, `text_fit.py`, `block_arrow.py`,
+  `export_layout.py`) are plain-`pytest`-testable (`tests/unit/`).
   - `mesh_cut.py` / `islands.py` - seam curve → real mesh bisection → BFS
-    flood-fill into islands → topology validation → (new) piece-to-piece
-    adjacency (`find_seam_partners`).
+    flood-fill into islands → topology validation → piece-to-piece
+    adjacency (`find_seam_partners`). The cut walks face to face along the
+    resampled, surface-projected seam path, inserting real vertices where it
+    crosses an edge. Islands too small to be intentional are folded into a
+    neighbor, and vertices along a dart are duplicated so it can open.
   - `curve_display.py` - the always-visible tube mesh that traces a seam
     curve on the surface (a separate display object, not the curve's own
     render - matters if you're chasing a rendering artifact near a seam,
     see `operators/preview.py::set_base_mesh_hidden`, which hides it
     alongside the base mesh whenever a same-shape preview is shown).
   - `layout.py` - shelf placement for new pieces.
-  - `polygon_offset.py` - hand-rolled 2D polygon grow/shrink (miter-join
-    offset-each-edge-then-reintersect) - deliberately *not* a Clipper2/
-    pyclipr binding, to stay a small dependency-free, cross-platform-
-    trivial pure-Python module. Known limitation: can produce a
-    self-intersecting result on an aggressively concave boundary with a
-    large shrink offset (raises `OffsetError` rather than returning
-    garbage).
-  - `island_cache.py` - session-only cache of the last real cut's
-    per-face island membership, keyed by a signature hash of the mesh +
-    modifiers + seam curves + material thickness. Lets a color-only sync
-    (`sync_piece_colors`) skip a full re-cut entirely unless something
-    that actually affects the cut changed. Does not survive a file/addon
-    reload - the first post-reload call is just a cache miss, not a bug.
+  - `polygon_offset.py` - hand-rolled 2D polygon grow/shrink (offset each
+    edge, then re-intersect) - deliberately *not* a Clipper2/pyclipr
+    binding, to stay a small dependency-free, cross-platform-trivial
+    pure-Python module. Corners sharper than 60 degrees are beveled instead
+    of mitered to a spike, and small self-intersecting loops (typically at
+    a dart tip) are cut out. Raises `OffsetError` when the result is still
+    unusable, e.g. a large shrink on an aggressively concave boundary.
+  - `simplify.py` - Ramer-Douglas-Peucker cleanup of the exported boundary
+    (0.75 mm tolerance), so mesh-topology noise isn't amplified by the
+    seam-allowance offset.
+  - `block_arrow.py`, `text_fit.py` - fit the grain arrow into a piece's
+    largest open run of space, and size/format its label text.
+  - `export_layout.py` - the export's own mm-space layout: rows grouped by
+    fur type (color + length). Unrelated to `layout.py`'s viewport
+    placement, which exports ignore.
+  - `island_cache.py` - a signature hash of everything the cut is taken to
+    depend on (mesh geometry and scale, modifiers and the objects they refer
+    to, seam curves and their position relative to the mesh, material thickness),
+    and a session-only record of the signature of the last real cut. Lets a
+    color-only sync (`sync_piece_colors`) skip a full re-cut unless that
+    signature changed. Each preview also stores the signature it was built
+    from on its own collection, which is saved with the file. The session
+    record does not survive a file/addon reload - the first post-reload
+    call is just a cache miss, not a bug.
   - `obj_io.py` - minimal OBJ read/write for the BFF subprocess round trip.
 
-- **`backends/bff.py`** - subprocess wrapper around the vendored/fetched
-  `bff-command-line` binary.
+- **`backends/bff.py`** - subprocess wrapper around the locally built
+  `bff-command-line` binary, with a 30-second timeout per piece.
 
 - **`operators/`** - the actual Blender operators, plus a few modules that
   are really "shared logic with a thin operator wrapper":
-  - `seam_curve.py` - seam curve creation/editing/display refresh.
+  - `seam_curve.py` - seam curve creation/editing/display refresh. A
+    `depsgraph_update_post` handler notices edited skeletons but only queues
+    them; a `bpy.app.timers` callback rebuilds the tube, because reading
+    evaluated geometry inside the handler triggers a cascade of updates.
+  - `links.py` - pointers and UUIDs between all of the above; see "Links".
+  - `collections.py` - every generated collection lives under one shared
+    "Seams to Fur Patterns" collection.
   - `flatten.py` - `compute_islands` (the shared entry point flatten,
     distortion, and any color-sync-on-cache-miss all route through, so
     island numbering never diverges between callers) and the flatten
@@ -110,7 +192,11 @@ incremental seam edits, not guaranteed correct after a drastic reshape.
     actual cut, not the flattened output), and the same-shape-preview
     mutual-exclusion bookkeeping (`hide_same_shape_previews`,
     `set_base_mesh_hidden`) that Cut/Sliced/Distortion preview all share.
-  - `distortion.py` - the in-place distortion preview: colors each piece
+    One refresh/toggle/clear operator trio, parameterized by `kind`, serves
+    all three; only refresh ever recomputes, and only if the preview is
+    stale.
+  - `distortion.py` - the in-place distortion preview (runs BFF itself, one
+    piece at a time on the main thread, so it blocks): colors each piece
     (at its original curved position) by a per-*vertex* (smoothed, not
     flat-per-face - a raw BFF per-face area ratio has a real, confirmed-
     live boundary artifact right at each piece's own seam edge) area-ratio
@@ -136,21 +222,41 @@ incremental seam edits, not guaranteed correct after a drastic reshape.
     arrow and notches reuse.
   - `export_common.py` - `gather_piece_export_data`, the one place that
     turns baked pieces + the data above into plain mm-space dicts
-    (boundary, cut line, grainline span, notch points, nearest fabric
-    swatch name) - both exporters consume this, so SVG and DXF can never
-    disagree about what a piece's data actually is.
+    (boundary, cut line, grain arrow, notch points, seam-partner labels,
+    nearest fabric swatch name) - both exporters consume this, so SVG and
+    DXF can never disagree about what a piece's data actually is. It reads
+    the last-baked flat objects and never re-flattens. A piece with a grain
+    direction is rotated so the nap points straight down the sheet; the
+    export's default seam allowance applies only to pieces whose own
+    `offset_mm` is 0. Cut lines are always computed here, never read from
+    the viewport's cut-line object. Pieces under 100 mm² are dropped as
+    slivers; that, and any allowance that can't be applied, is reported.
+    `pieces_for_export` is the operators' shared entry point and does the
+    outdated-piece check.
   - `export_svg.py` / `export_dxf.py` - thin operators around
     `export/svg.py` / `export/dxf.py`.
 
 - **`export/`** - bpy-free document builders (plain piece dicts in,
   document text out - directly `pytest`-testable):
-  - `svg.py` - reference/cut-line polygons, grainline (a real double-
-    headed arrow), notch tick marks, swatch-name label.
+  - `svg.py` - laid out for LightBurn, which assigns cut layers by exact
+    stroke color and ignores SVG layers: black for cut lines and notch
+    slits, blue for sew lines, red for the grain arrow and text, gray for
+    the fur-type group boxes. Each piece is one `<g>`, so it drags as a
+    unit. A piece with no seam allowance has its outline drawn as the cut
+    line.
+  - `stroke_font.py` - single-stroke vector lettering for the SVG, since
+    LightBurn doesn't import SVG text faithfully. Seam-partner numbers are
+    kept upright and underlined, so 6 and 9 can't be confused.
+  - `notch.py` - turns a notch point into a slit from the sew line out to
+    the cut line (or 3 mm outward if there is none).
   - `dxf.py` - a minimal hand-written ASCII DXF R12 writer (no `ezdxf`
     dependency, same reasoning as `polygon_offset.py`) with
     `SEWLINE`/`CUTLINE`/`GRAINLINE`/`NOTCHES`/`LABELS` layers, following
     the AAMA/ASTM garment-industry convention of organizing layers by
-    *purpose*, not per piece.
+    *purpose*, not per piece. Text is real `TEXT` entities. Seam-partner
+    labels and group boxes are SVG-only.
+
+  Both show each piece as seen from the outside (fur side) of the model.
 
 - **`fur_colors.py`** - the 66-entry faux-fur color palette (sourced from
   a real fabric vendor's physical swatch card - see the module docstring)
@@ -161,7 +267,15 @@ incremental seam edits, not guaranteed correct after a drastic reshape.
   (clicking a piece's object in the viewport updates the Pieces list, via
   an `bpy.msgbus` subscription on the active object - `Panel.draw()` alone
   is *not* a reliable trigger for reacting to a selection change, a real
-  dead end hit during development).
+  dead end hit during development). `draw()` must stay read-only apart from
+  that sync's fallback; creating or changing materials there raises.
+  `ui/operators_menu.py` adds the main operators to the viewport's Object
+  menu.
+
+- **`properties.py`**, **`preferences.py`** - the data model above, and a
+  preferences page that only reports whether the BFF binary was found.
+  Property update callbacks import `operators/appearance.py` lazily, to
+  refresh a visible fur preview without a circular import.
 
 ## Notches (piece-to-piece alignment marks)
 
@@ -179,17 +293,39 @@ is what actually works.
 
 At export time (`export_common.py`), a shared run shorter than 3cm is
 skipped entirely; otherwise a notch is placed 1cm inset from each end
-(not on the corner itself) plus a midpoint notch if the run is longer
-than ~15cm.
+(not on the corner itself) plus a midpoint notch if the run is at least
+15cm. Each point is then snapped onto the piece's real boundary. The same
+runs also give the SVG its seam-partner labels ("this edge sews to piece
+N").
+
+## Tests
+
+`tests/unit/` is plain `pytest` over the bpy-free modules. `tests/headless/`
+runs inside `blender --background` against the *installed* extension, so
+rebuild and reinstall before running it. Nothing automated covers the modal
+paths (drawing seams, dragging grain, the threaded `flatten_all`) end to end;
+the thread-pool test drives the flatten stages directly.
+`test_regressions.py` covers the bugs from the 2026-12-27 review.
 
 ## Known rough edges / deliberately deferred
 
+- **A seam that joins a piece to itself** (a tube with one lengthwise seam)
+  flattens, but gets no notches or seam-partner labels: `find_seam_partners`
+  only looks at edges between different pieces.
+- **Junctions between seams** - seams that cross or meet are only guaranteed
+  to cut cleanly if they share a vertex in one skeleton object.
+- **Mirror support** - mirror snapping and grain mirroring use the first
+  enabled axis of the first Mirror modifier only.
+- **Units** - export supports metric or unitless scenes and refuses imperial
+  ones, rather than risk a wrong-scale pattern.
 - **Nesting** - `geometry/layout.py` avoids overlap, nothing more; a real
   bin-packing optimizer for material-usage efficiency is out of scope for
   now.
 - **Per-edge seam allowance** - `SeamsToFurEdgeAllowance` exists as a
   reserved, currently-unused PropertyGroup; only the simpler uniform
   per-piece `offset_mm` is wired up.
-- **BFF binary** - vendored per-platform build only for the platform
-  actively developed on; the fetch-on-first-use / cross-platform-CI-build
-  strategy for real distribution is future work (see `backends/bff.py`).
+- **BFF binary** - built locally and git-ignored, dynamically linked
+  against system SuiteSparse, so it isn't redistributable. The manifest
+  lists four platforms and a network permission, but nothing fetches a
+  binary yet; fetch-on-first-use and cross-platform CI builds are future
+  work (see `backends/bff.py`).

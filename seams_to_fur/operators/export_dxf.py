@@ -38,20 +38,8 @@ class SEAMS_TO_FUR_OT_export_dxf(Operator, ExportHelper):
         return obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
-        mesh_obj = target.resolve_mesh_obj(context)
-
-        try:
-            mm_scale = export_common.blender_units_to_mm(context)
-        except RuntimeError as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-
-        override = self.seam_allowance_mm if self.seam_allowance_mm > 0.0 else None
-        pieces = export_common.gather_piece_export_data(
-            context, mesh_obj, mm_scale, seam_allowance_override_mm=override
-        )
-        if not pieces:
-            self.report({"ERROR"}, "No flattened pieces to export - run Flatten All first")
+        pieces = export_common.pieces_for_export(self, context)
+        if pieces is None:
             return {"CANCELLED"}
 
         dxf_doc = dxf_export.build_dxf(pieces)

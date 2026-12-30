@@ -6,12 +6,11 @@ logic or drifts out of sync with another.
 
 import math
 
-import bpy
 from mathutils import Vector
 
 from ..fur_colors import nearest_swatch_name
 from ..geometry import block_arrow, boundary, export_layout, polygon_offset, simplify, text_fit
-from . import appearance
+from . import appearance, flatten, links, target
 
 # Pieces smaller than this (sew-line area) are skipped entirely - a
 # defensive catch for a genuinely-degenerate sliver artifact, not a
@@ -411,7 +410,68 @@ def _grainline_arrow_for_piece(boundary_mm, grainline_mm):
     return arrow
 
 
-def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_override_mm=None):
+def _quoted(names):
+    return ", ".join(f"'{name}'" for name in names)
+
+
+def export_blocker(context, mesh_obj):
+    """Why this mesh's flattened pieces can't be exported as they are, or
+    None if they're up to date. Cutting real fabric from an outdated pattern
+    is worse than having to click Flatten All first."""
+    signature = flatten.current_signature(context, mesh_obj)
+
+    failed, outdated = [], []
+    for piece in mesh_obj.seams_to_fur_pieces:
+        if piece.flatten_dirty or links.flat_object(mesh_obj, piece) is None:
+            (failed if piece.error_message else outdated).append(piece)
+    if failed:
+        details = "; ".join(f"'{p.name}': {p.error_message}" for p in failed)
+        return f"Not exported - these pieces failed to flatten: {details}"
+    if outdated:
+        return (
+            f"Not exported - out of date since the last flatten: "
+            f"{_quoted(p.name for p in outdated)}. Run Flatten All first"
+        )
+    # The dirty flags are only as good as the last cut: moving a seam or
+    # editing the mesh doesn't set them by itself.
+    if mesh_obj.seams_to_fur_cut_signature != signature:
+        return (
+            "Not exported - the mesh, its modifiers or its seams may have changed since "
+            "the last flatten. Run Flatten All first"
+        )
+    return None
+
+
+def pieces_for_export(operator, context):
+    """The shared part of every export operator: gathers the active mesh's
+    pieces, reporting whatever is wrong through operator. Returns None if
+    nothing should be written."""
+    mesh_obj = target.resolve_mesh_obj(context)
+    try:
+        mm_scale = blender_units_to_mm(context)
+    except RuntimeError as exc:
+        operator.report({"ERROR"}, str(exc))
+        return None
+
+    blocker = export_blocker(context, mesh_obj)
+    if blocker is not None:
+        operator.report({"ERROR"}, blocker)
+        return None
+
+    warnings = []
+    override = operator.seam_allowance_mm if operator.seam_allowance_mm > 0.0 else None
+    pieces = gather_piece_export_data(
+        context, mesh_obj, mm_scale, seam_allowance_override_mm=override, warnings=warnings
+    )
+    if not pieces:
+        operator.report({"ERROR"}, "No flattened pieces to export - run Flatten All first")
+        return None
+    for warning in warnings:
+        operator.report({"WARNING"}, warning)
+    return pieces
+
+
+def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_override_mm=None, warnings=None):
     """One dict per flattened piece, in plain mm-space data any exporter
     can consume without touching bpy/Blender-specific types again:
 
@@ -474,32 +534,38 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
     seam_allowance_override_mm: a fallback, not a blanket override - only
     applies to a piece whose own offset_mm is still 0 (i.e. no seam
     allowance has ever been set on it individually), computing cut_line_mm
-    fresh at this one uniform distance via geometry.polygon_offset instead
-    of leaving it None. Any piece that already has its own nonzero
-    offset_mm keeps using that and its already-baked cut_line_object,
-    completely unaffected by this value - the point is to give every
+    at this one uniform distance instead of leaving it None. Any piece that
+    already has its own nonzero offset_mm keeps using that, completely
+    unaffected by this value - the point is to give every
     not-yet-configured piece a sane default seam allowance for this
     export, not to clobber allowances someone already deliberately tuned
     per piece. None (the default) leaves every offset_mm==0 piece with no
-    cut line at all, exactly as before this parameter existed. A piece
-    whose boundary can't be offset that far (geometry.polygon_offset.
-    OffsetError - too concave a boundary for the distance) is skipped the
-    same way a piece missing its baked cut_line_object already was:
-    cut_line_mm just comes back None, not a hard failure for the whole
-    export.
+    cut line at all.
+
+    Cut lines are always computed here from the piece's boundary, never
+    read back from the viewport's cut-line object.
+
+    warnings, if given, is a list that gets a message for anything left out
+    of the result: a piece whose boundary can't be offset by its allowance
+    (cut_line_mm is None then, not a failure of the whole export), or a
+    piece skipped entirely.
     """
+    if warnings is None:
+        warnings = []
+    no_cut_line, bad_outline, too_small = [], [], []
     piece_by_uuid = {p.uuid: p for p in mesh_obj.seams_to_fur_pieces}
 
     pieces = []
     for piece in mesh_obj.seams_to_fur_pieces:
-        flat_obj = bpy.data.objects.get(piece.flattened_object) if piece.flattened_object else None
-        if flat_obj is None or flat_obj.type != "MESH":
+        flat_obj = links.flat_object(mesh_obj, piece)
+        if flat_obj is None:
             continue
 
         faces = [list(poly.vertices) for poly in flat_obj.data.polygons]
         try:
             loop_indices = boundary.ordered_boundary_loop(faces)
         except boundary.BoundaryError:
+            bad_outline.append(piece.name)
             continue
 
         mat = flat_obj.matrix_world
@@ -511,27 +577,18 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
         boundary_mm = simplify.simplify_polygon(boundary_mm)
 
         if polygon_offset.polygon_area(boundary_mm) < MIN_PIECE_AREA_MM2:
+            too_small.append(piece.name)
             continue
 
-        cut_line_mm = None
-        use_override = (
-            piece.offset_mm == 0.0
-            and seam_allowance_override_mm is not None
-            and seam_allowance_override_mm > 0.0
-        )
-        if use_override:
+        offset_mm = piece.offset_mm
+        if offset_mm == 0.0 and seam_allowance_override_mm is not None:
             offset_mm = seam_allowance_override_mm
+        cut_line_mm = None
+        if offset_mm != 0.0:
             try:
                 cut_line_mm = polygon_offset.offset_polygon(boundary_mm, offset_mm)
             except polygon_offset.OffsetError:
-                cut_line_mm = None
-        else:
-            offset_mm = piece.offset_mm
-            cut_obj = bpy.data.objects.get(piece.cut_line_object) if piece.cut_line_object else None
-            if cut_obj is not None and cut_obj.type == "CURVE" and cut_obj.data.splines:
-                spline = cut_obj.data.splines[0]
-                cmat = cut_obj.matrix_world
-                cut_line_mm = [_local_to_mm(cmat, mm_scale, pt.co.to_3d()) for pt in spline.points]
+                no_cut_line.append(piece.name)
 
         xs = [p[0] for p in boundary_mm]
         ys = [p[1] for p in boundary_mm]
@@ -595,6 +652,16 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
             export_layout.rotate_piece_geometry(piece_dict, target_angle - current_angle, label_pos_mm)
 
         pieces.append(piece_dict)
+
+    if no_cut_line:
+        warnings.append(
+            f"No cut line for {_quoted(no_cut_line)}: the seam allowance doesn't fit the outline. "
+            f"These would be cut on the sew line - try a smaller allowance"
+        )
+    if bad_outline:
+        warnings.append(f"Left out {_quoted(bad_outline)}: no usable outline")
+    if too_small:
+        warnings.append(f"Left out {_quoted(too_small)}: smaller than {MIN_PIECE_AREA_MM2:.0f} mm²")
 
     # Fabric-swatch-grouped grid layout regenerated fresh for export - not
     # whatever positions flatten_all's own viewport-oriented layout (or a

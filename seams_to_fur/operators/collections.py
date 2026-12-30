@@ -26,13 +26,18 @@ def get_or_create_root_collection(context):
 def get_or_create_child_collection(context, name):
     """A named collection linked under the shared root (not directly under
     the scene) - the usual way every other module here should create one
-    of its own generated collections."""
-    root = get_or_create_root_collection(context)
+    of its own generated collections. Collections that belong to one
+    source mesh go through links.get_or_create_collection instead."""
     coll = bpy.data.collections.get(name)
     if coll is None:
         coll = bpy.data.collections.new(name)
-        root.children.link(coll)
-    elif coll.name not in root.children:
+    ensure_under_root(context, coll)
+    return coll
+
+
+def ensure_under_root(context, coll):
+    root = get_or_create_root_collection(context)
+    if coll.name not in root.children:
         # Migrates a collection created before this shared root existed
         # (or before a name change) - unlink from wherever it currently is
         # first, a collection can't be linked under two parents at once.
@@ -42,4 +47,3 @@ def get_or_create_child_collection(context, name):
         if coll.name in context.scene.collection.children:
             context.scene.collection.children.unlink(coll)
         root.children.link(coll)
-    return coll

@@ -29,6 +29,7 @@ from collections import Counter
 
 import bpy
 
+from ..properties import suspend_updates
 from . import curve_display, mesh_cut
 
 
@@ -212,7 +213,17 @@ def isolate_islands(bm, seam_edge_indices):
     return face_island, island_id
 
 
-def merge_small_islands(bm, face_island, seam_edge_indices, min_area):
+def _face_area(face, scale):
+    """face's area, in world units if the mesh's scale matrix is given."""
+    if scale is None:
+        return face.calc_area()
+    points = [scale @ v.co for v in face.verts]
+    return sum(
+        (points[i] - points[0]).cross(points[i + 1] - points[0]).length / 2.0 for i in range(1, len(points) - 1)
+    )
+
+
+def merge_small_islands(bm, face_island, seam_edge_indices, min_area, scale=None):
     """Merges any island whose total face area is below min_area into
     whichever neighboring island it shares the most (seam) boundary with.
 
@@ -223,6 +234,9 @@ def merge_small_islands(bm, face_island, seam_edge_indices, min_area):
     dropped, since they're
     no longer a genuine island boundary.
 
+    min_area is in world units; scale is the mesh's scale matrix, or None
+    if it has none.
+
     Mutates face_island in place (island ids remain contiguous 0..N-1
     after merging/renumbering). Returns the updated seam edge index set.
     """
@@ -232,7 +246,7 @@ def merge_small_islands(bm, face_island, seam_edge_indices, min_area):
     island_faces = {}
     for f_idx, isl in face_island.items():
         island_faces.setdefault(isl, []).append(f_idx)
-    island_area = {isl: sum(bm.faces[f].calc_area() for f in faces) for isl, faces in island_faces.items()}
+    island_area = {isl: sum(_face_area(bm.faces[f], scale) for f in faces) for isl, faces in island_faces.items()}
 
     changed = True
     while changed:
@@ -254,6 +268,12 @@ def merge_small_islands(bm, face_island, seam_edge_indices, min_area):
                 continue
 
             target = max(neighbor_votes, key=neighbor_votes.get)
+            # Only the seam between the two goes. The target can have cuts
+            # of its own (a dart, or the slit that opens up a tube).
+            for f_idx in island_faces[isl]:
+                for e in bm.faces[f_idx].edges:
+                    if any(face_island.get(lf.index) == target for lf in e.link_faces):
+                        seam_set.discard(e.index)
             for f_idx in island_faces[isl]:
                 face_island[f_idx] = target
             island_faces[target].extend(island_faces[isl])
@@ -261,10 +281,6 @@ def merge_small_islands(bm, face_island, seam_edge_indices, min_area):
             del island_faces[isl]
             del island_area[isl]
 
-            for f_idx in island_faces[target]:
-                for e in bm.faces[f_idx].edges:
-                    if e.index in seam_set and len({face_island.get(lf.index) for lf in e.link_faces}) <= 1:
-                        seam_set.discard(e.index)
             changed = True
 
     remap = {old: new for new, old in enumerate(sorted(island_area.keys()))}
@@ -343,54 +359,43 @@ def split_island_for_flatten(bm, island_face_indices, seam_edge_indices):
     return verts_list, faces_local
 
 
-def validate_island_topology(bm, face_indices):
-    """Check that the given faces form a single disk (genus-0, one boundary
-    loop, manifold). Raises TopologyError with a human-readable reason if
+def validate_disk_topology(faces):
+    """Check that faces (lists of vertex indices, as returned by
+    split_island_for_flatten) form a single disk: manifold, one boundary
+    loop, no holes. Raises TopologyError with a human-readable reason if
     not, rather than letting bad topology reach the flattening backend.
+
+    Works on the split island, not the raw one, because a cut inside an
+    island changes its topology: a tube with one lengthwise seam is a ring
+    until the seam's vertices are duplicated, and a disk after.
     """
-    bm.faces.ensure_lookup_table()
-    faces = [bm.faces[i] for i in face_indices]
-    face_set = set(face_indices)
-
     verts = set()
-    edges = {}
-    for f in faces:
-        for v in f.verts:
-            verts.add(v.index)
-        for e in f.edges:
-            edges[e.index] = edges.get(e.index, 0) + 1
+    edges = Counter()
+    for face in faces:
+        verts.update(face)
+        edges.update(frozenset((face[i], face[(i + 1) % len(face)])) for i in range(len(face)))
 
-    v_count = len(verts)
-    e_count = len(edges)
-    f_count = len(faces)
+    worst = max(edges.values(), default=0)
+    if worst > 2:
+        raise TopologyError(
+            f"Island has a non-manifold edge (shared by {worst} faces); "
+            f"clean up the mesh before flattening"
+        )
 
-    # Non-manifold within the island: an edge shared by >2 island faces.
-    for e_idx, count in edges.items():
-        if count > 2:
-            raise TopologyError(
-                f"Island has a non-manifold edge (shared by {count} faces); "
-                f"clean up the mesh before flattening"
-            )
-
-    # Boundary edges are those touched by exactly one island face.
-    boundary_edge_count = sum(1 for c in edges.values() if c == 1)
-    if boundary_edge_count == 0:
+    if all(count == 2 for count in edges.values()):
         raise TopologyError(
             "Island has no boundary (it wraps around closed, e.g. an "
             "un-seamed sphere) - add a seam curve to cut it open"
         )
 
-    # Disk check: Euler characteristic V - E + F should be 1 for a single
-    # disk with one boundary loop.
-    euler = v_count - e_count + f_count
+    # Euler characteristic V - E + F is 1 for a disk with one boundary loop.
+    euler = len(verts) - len(edges) + len(faces)
     if euler != 1:
         raise TopologyError(
             f"Island is not a single disk (Euler characteristic {euler}, "
             f"expected 1) - it likely has a hole or multiple boundary loops; "
             f"add another seam curve to split it further"
         )
-
-    return True
 
 
 def _island_centroid(bm, face_indices):
@@ -402,24 +407,25 @@ def _island_centroid(bm, face_indices):
     return total / len(face_indices)
 
 
-def _island_hash(bm, face_indices):
+def _island_hash(bm, face_indices, scale=None):
     """A fingerprint of one island's cut geometry - its faces and their
     vertex positions (rounded, so float noise between two identical
     recomputes can't make them differ). Changes whenever the piece's
-    actual shape would: a seam moving, the source mesh being edited, or a
-    modifier upstream changing its result."""
+    actual shape would: a seam moving, the source mesh being edited, a
+    modifier upstream changing its result, or the object being rescaled."""
     import hashlib
 
     bm.faces.ensure_lookup_table()
     digest = hashlib.sha1()
     for face_idx in sorted(face_indices):
         for vert in bm.faces[face_idx].verts:
-            digest.update(("%.6f,%.6f,%.6f;" % tuple(vert.co)).encode())
+            co = vert.co if scale is None else scale @ vert.co
+            digest.update(("%.6f,%.6f,%.6f;" % tuple(co)).encode())
         digest.update(b"|")
     return digest.hexdigest()
 
 
-def sync_piece_settings(obj, bm, face_island, island_count):
+def sync_piece_settings(obj, bm, face_island, island_count, scale=None):
     """Reconcile obj.seams_to_fur_pieces with the freshly computed islands, keeping
     existing UUIDs (and therefore offset/color/etc settings) for islands
     that are spatially close to a previous piece's sample point.
@@ -438,7 +444,7 @@ def sync_piece_settings(obj, bm, face_island, island_count):
     island_centroids = {
         island_id: _island_centroid(bm, faces) for island_id, faces in island_faces.items()
     }
-    island_hashes = {island_id: _island_hash(bm, faces) for island_id, faces in island_faces.items()}
+    island_hashes = {island_id: _island_hash(bm, faces, scale) for island_id, faces in island_faces.items()}
     from mathutils import Vector
 
     prev_points = [(p.uuid, Vector(p.sample_point)) for p in obj.seams_to_fur_pieces if p.uuid]
@@ -482,8 +488,8 @@ def sync_piece_settings(obj, bm, face_island, island_count):
             "grain_anchor": tuple(p.grain_anchor),
             "has_grain_direction": p.has_grain_direction,
             "fur_length": p.fur_length,
-            "flattened_object": p.flattened_object,
-            "cut_line_object": p.cut_line_object,
+            "flat_object": p.flat_object,
+            "cut_line": p.cut_line,
             "error_message": p.error_message,
             "flatten_dirty": p.flatten_dirty,
             "baked_island_hash": p.baked_island_hash,
@@ -515,37 +521,38 @@ def sync_piece_settings(obj, bm, face_island, island_count):
         used_names.add(name)
         return name
 
-    obj.seams_to_fur_pieces.clear()
-    for island_id, piece_uuid in new_pieces_data:
-        entry = obj.seams_to_fur_pieces.add()
-        entry.piece_id = island_id
-        entry.uuid = piece_uuid
-        entry.sample_point = island_centroids[island_id]
-        old = old_by_uuid.get(piece_uuid)
-        if old is not None:
-            entry.name = old["name"]
-            entry.offset_mm = old["offset_mm"]
-            entry.color = old["color"]
-            entry.grain_direction = old["grain_direction"]
-            entry.grain_anchor = old["grain_anchor"]
-            entry.has_grain_direction = old["has_grain_direction"]
-            entry.fur_length = old["fur_length"]
-            entry.flattened_object = old["flattened_object"]
-            entry.cut_line_object = old["cut_line_object"]
-            entry.error_message = old["error_message"]
-            entry.baked_island_hash = old["baked_island_hash"]
-        else:
-            entry.name = _next_unused_name()
-        entry.island_hash = island_hashes[island_id]
-        # Recomputing islands happens for plenty of reasons that don't
-        # change a piece (a preview or color sync re-runs this whole
-        # pipeline) - only a piece whose actual cut geometry now differs
-        # from what it was last baked from needs re-flattening. A piece
-        # already marked dirty (e.g. by a seam edit) stays dirty until it
-        # is actually re-baked.
-        entry.flatten_dirty = (
-            old is None or old["flatten_dirty"] or entry.baked_island_hash != entry.island_hash
-        )
+    with suspend_updates():
+        obj.seams_to_fur_pieces.clear()
+        for island_id, piece_uuid in new_pieces_data:
+            entry = obj.seams_to_fur_pieces.add()
+            entry.piece_id = island_id
+            entry.uuid = piece_uuid
+            entry.sample_point = island_centroids[island_id]
+            old = old_by_uuid.get(piece_uuid)
+            if old is not None:
+                entry.name = old["name"]
+                entry.offset_mm = old["offset_mm"]
+                entry.color = old["color"]
+                entry.grain_direction = old["grain_direction"]
+                entry.grain_anchor = old["grain_anchor"]
+                entry.has_grain_direction = old["has_grain_direction"]
+                entry.fur_length = old["fur_length"]
+                entry.flat_object = old["flat_object"]
+                entry.cut_line = old["cut_line"]
+                entry.error_message = old["error_message"]
+                entry.baked_island_hash = old["baked_island_hash"]
+            else:
+                entry.name = _next_unused_name()
+            entry.island_hash = island_hashes[island_id]
+            # Recomputing islands happens for plenty of reasons that don't
+            # change a piece (a preview or color sync re-runs this whole
+            # pipeline) - only a piece whose actual cut geometry now differs
+            # from what it was last baked from needs re-flattening. A piece
+            # already marked dirty (e.g. by a seam edit) stays dirty until it
+            # is actually re-baked.
+            entry.flatten_dirty = (
+                old is None or old["flatten_dirty"] or entry.baked_island_hash != entry.island_hash
+            )
 
 
 def _chain_edges_into_runs(edges):

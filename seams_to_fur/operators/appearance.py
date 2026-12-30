@@ -32,12 +32,12 @@ from mathutils.bvhtree import BVHTree
 from mathutils.geometry import tessellate_polygon
 
 from ..geometry import curve_display, island_cache
+from ..properties import suspend_updates
 from . import flatten as flatten_ops
-from . import preview
-from . import target
+from . import links, preview, target
+from .links import GRAIN_ARROW_COLLECTION
 from .preview import get_or_create_piece_material as _get_or_create_piece_material
 
-GRAIN_ARROW_COLLECTION = "STF Grain Directions"
 GRAIN_ARROW_COLOR = (0.1, 0.6, 1.0, 1.0)
 
 # Fixed regardless of arrow length ("length" here means the drag distance,
@@ -114,7 +114,7 @@ def sync_piece_colors(context, mesh_obj):
     # current island structure.
     for piece in mesh_obj.seams_to_fur_pieces:
         mat = _get_or_create_piece_material(piece)
-        flat_obj = bpy.data.objects.get(piece.flattened_object) if piece.flattened_object else None
+        flat_obj = links.flat_object(mesh_obj, piece)
         if flat_obj is not None:
             flat_obj.color = tuple(piece.color)
             flat_mesh = flat_obj.data
@@ -132,16 +132,25 @@ def sync_piece_colors(context, mesh_obj):
     # user deleted it manually) - there's no way to create it without a
     # real bm, and the cache alone (just centroid summaries) can't provide
     # one, so a first-ever build always costs one real cut regardless.
-    cut_obj_exists = bpy.data.objects.get(f"{mesh_obj.name}.cut") is not None
-    if not island_cache.is_cut_cached(mesh_obj, seam_curves) or not cut_obj_exists:
+    #
+    # The cache only says the *pieces* match the current cut. A flatten
+    # updates those without touching either preview, so each preview's own
+    # signature has to be checked too.
+    signature = flatten_ops.current_signature(context, mesh_obj, seam_curves)
+    sliced_exists = preview.is_preview_cached(mesh_obj, preview.SLICED_COLLECTION_PREFIX)
+    if (
+        not island_cache.is_cut_cached(mesh_obj, seam_curves)
+        or not preview.is_preview_cached(mesh_obj, preview.CUT_PREVIEW_COLLECTION_PREFIX)
+        or preview.is_preview_stale(mesh_obj, preview.CUT_PREVIEW_COLLECTION_PREFIX, signature)
+        or (sliced_exists and preview.is_preview_stale(mesh_obj, preview.SLICED_COLLECTION_PREFIX, signature))
+    ):
         bm, face_island, seam_edges, _island_count = flatten_ops.compute_islands(
             context, mesh_obj, seam_curves
         )
         island_cache.store_from_islands(mesh_obj, seam_curves, bm, face_island)
 
         preview.build_cut_preview_object(context, mesh_obj, bm, seam_edges, face_island)
-        sliced_coll_name = f"{preview.SLICED_COLLECTION_PREFIX}{mesh_obj.name}"
-        if bpy.data.collections.get(sliced_coll_name) is not None:
+        if sliced_exists:
             preview.build_sliced_preview_objects(
                 context, mesh_obj, bm, face_island, seam_edges, mesh_obj.seams_to_fur_pieces
             )
@@ -285,7 +294,7 @@ class SEAMS_TO_FUR_OT_set_fur_length(Operator):
             )
             return {"CANCELLED"}
         for piece in pieces:
-            piece.fur_length = self.length_m
+            piece.fur_length = self.length_m / (context.scene.unit_settings.scale_length or 1.0)
         self.report({"INFO"}, f"Set fur length for {len(pieces)} piece(s)")
         return {"FINISHED"}
 
@@ -324,8 +333,8 @@ def _flat_arrow_object_name(flat_obj):
     return f"{flat_obj.name}.flat_grain_arrow"
 
 
-def _remove_object(name):
-    obj = bpy.data.objects.get(name)
+def _remove_arrow(mesh_obj, piece, kind):
+    obj = links.grain_arrow(mesh_obj, piece, kind)
     if obj is not None:
         bpy.data.objects.remove(obj, do_unlink=True)
 
@@ -342,10 +351,13 @@ def _project_tangent(direction, normal):
     return tangent.normalized() if tangent.length > 1e-6 else None
 
 
-def _place_arrow(context, parent_obj, name, start_local, direction_local, length):
-    """(Re)builds a real arrow-shaped MESH (cylinder shaft + cone head,
+def _place_arrow(context, mesh_obj, piece, kind, start_local, direction_local, length):
+    """(Re)builds the piece's grain arrow - on the source mesh if kind is
+    links.ARROW_CURVED, on its flattened piece if links.ARROW_FLAT.
+
+    It's a real arrow-shaped MESH (cylinder shaft + cone head,
     built directly via bmesh - not a beveled curve, see below) from
-    start_local along direction_local, in parent_obj's local space -
+    start_local along direction_local, in the parent's local space -
     parented with an IDENTITY parent-inverse (not
     parent_obj.matrix_world.inverted()) so the mesh's own vertex
     coordinates are genuinely interpreted as parent-local and transformed
@@ -373,6 +385,13 @@ def _place_arrow(context, parent_obj, name, start_local, direction_local, length
     regardless of `length` - only the shaft/head lengths scale with it -
     so a long dragged arrow reads as a long, normal-thickness arrow, not
     an oversized cone."""
+    if kind == links.ARROW_FLAT:
+        parent_obj = links.flat_object(mesh_obj, piece)
+        name = _flat_arrow_object_name(parent_obj)
+    else:
+        parent_obj = mesh_obj
+        name = _arrow_object_name(mesh_obj, piece)
+
     head_length = min(length * 0.3, length * 0.9)
     shaft_length = length - head_length
     shaft_radius = GRAIN_ARROW_SHAFT_DIAMETER / 2.0
@@ -416,7 +435,7 @@ def _place_arrow(context, parent_obj, name, start_local, direction_local, length
     for face in smooth_faces:
         face.smooth = True
 
-    obj = bpy.data.objects.get(name)
+    obj = links.grain_arrow(mesh_obj, piece, kind)
     if obj is not None and obj.type != "MESH":
         # Migrates any arrow object left over from the old Curve-based
         # version, cheaply and idempotently.
@@ -433,6 +452,8 @@ def _place_arrow(context, parent_obj, name, start_local, direction_local, length
     bm.free()
     obj.data.update()
 
+    links.tag(obj, mesh_obj, piece)
+    obj[links.KIND_PROP] = kind
     obj.parent = parent_obj
     obj.matrix_parent_inverse = Matrix.Identity(4)
     obj.show_in_front = True
@@ -606,13 +627,11 @@ def refresh_grain_arrow(context, mesh_obj, piece):
     3D->2D triangle correspondence (see _map_direction_to_flat). Safe to
     call repeatedly. Removes both arrows if the piece has no grain
     direction set (has_grain_direction False)."""
-    arrow_name = _arrow_object_name(mesh_obj, piece)
-    flat_obj = bpy.data.objects.get(piece.flattened_object) if piece.flattened_object else None
+    flat_obj = links.flat_object(mesh_obj, piece)
 
     if not piece.has_grain_direction:
-        _remove_object(arrow_name)
-        if flat_obj is not None:
-            _remove_object(_flat_arrow_object_name(flat_obj))
+        _remove_arrow(mesh_obj, piece, links.ARROW_CURVED)
+        _remove_arrow(mesh_obj, piece, links.ARROW_FLAT)
         return None
 
     direction = Vector(piece.grain_direction)
@@ -622,9 +641,9 @@ def refresh_grain_arrow(context, mesh_obj, piece):
     max_dim = max(mesh_obj.dimensions) if max(mesh_obj.dimensions) > 0 else 1.0
     length = max_dim * 0.12
     start = Vector(piece.grain_anchor)
-    arrow = _place_arrow(context, mesh_obj, arrow_name, start, direction, length)
+    arrow = _place_arrow(context, mesh_obj, piece, links.ARROW_CURVED, start, direction, length)
 
-    if flat_obj is not None and flat_obj.type == "MESH":
+    if flat_obj is not None:
         proxy = _build_flat_proxy(flat_obj)
         if proxy is not None:
             mapped = _map_direction_to_flat(*proxy, start, direction)
@@ -632,10 +651,43 @@ def refresh_grain_arrow(context, mesh_obj, piece):
                 anchor_2d, direction_2d = mapped
                 flat_dim = max(flat_obj.dimensions)
                 flat_length = flat_dim * 0.15 if flat_dim > 0 else length
-                _place_arrow(
-                    context, flat_obj, _flat_arrow_object_name(flat_obj), anchor_2d, direction_2d, flat_length
-                )
+                _place_arrow(context, mesh_obj, piece, links.ARROW_FLAT, anchor_2d, direction_2d, flat_length)
     return arrow
+
+
+# (mesh session_uid, piece uuid) of pieces whose fur still has to catch up
+# with an edited grain direction.
+_pending_grain_fur = set()
+
+
+def _run_pending_grain_fur():
+    pending = list(_pending_grain_fur)
+    _pending_grain_fur.clear()
+    for mesh_uid, piece_uuid in pending:
+        mesh_obj = next((o for o in bpy.data.objects if o.session_uid == mesh_uid), None)
+        for piece in mesh_obj.seams_to_fur_pieces if mesh_obj is not None else ():
+            if piece.uuid == piece_uuid:
+                refresh_piece_fur_full(bpy.context, mesh_obj, piece)
+                break
+    return None
+
+
+def refresh_grain_after_edit(context, mesh_obj, piece):
+    """For grain_direction edits made outside the drag tool (the N-panel
+    field, or a script). The arrow follows immediately. The fur has to be
+    re-aligned, which is too slow for every step of a slider drag, so with
+    a UI it waits until the value has stopped changing."""
+    if links.grain_arrow(mesh_obj, piece, links.ARROW_CURVED) is not None:
+        refresh_grain_arrow(context, mesh_obj, piece)
+    if _piece_fur_modifier(mesh_obj, piece)[1] is None:
+        return
+    if bpy.app.background:
+        refresh_piece_fur_full(context, mesh_obj, piece)
+        return
+    _pending_grain_fur.add((mesh_obj.session_uid, piece.uuid))
+    if bpy.app.timers.is_registered(_run_pending_grain_fur):
+        bpy.app.timers.unregister(_run_pending_grain_fur)
+    bpy.app.timers.register(_run_pending_grain_fur, first_interval=0.25)
 
 
 def _clear_grain_direction(context, mesh_obj, piece):
@@ -665,8 +717,8 @@ def _piece_sliced_bvhs(mesh_obj):
     which piece a given point or face belongs to."""
     piece_bvhs = []
     for piece in mesh_obj.seams_to_fur_pieces:
-        sliced_obj = bpy.data.objects.get(f"{mesh_obj.name}.{piece.name}.sliced")
-        if sliced_obj is None or sliced_obj.type != "MESH":
+        sliced_obj = links.sliced_object(mesh_obj, piece)
+        if sliced_obj is None:
             continue
         bm = bmesh.new()
         bm.from_mesh(sliced_obj.data)
@@ -729,7 +781,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
         invocation and cached - rebuilding a BVH on every mouse-move tick
         would make the live flat-piece preview noticeably laggy."""
         if piece.uuid not in self.flat_proxies:
-            flat_obj = bpy.data.objects.get(piece.flattened_object) if piece.flattened_object else None
+            flat_obj = links.flat_object(self.mesh_obj, piece)
             self.flat_proxies[piece.uuid] = _build_flat_proxy(flat_obj) if flat_obj is not None else None
         return self.flat_proxies[piece.uuid]
 
@@ -744,7 +796,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
         anchor_2d, direction_2d = mapped
         flat_dim = max(flat_obj.dimensions)
         flat_length = flat_dim * 0.15 if flat_dim > 0 else 0.05
-        _place_arrow(context, flat_obj, _flat_arrow_object_name(flat_obj), anchor_2d, direction_2d, flat_length)
+        _place_arrow(context, self.mesh_obj, piece, links.ARROW_FLAT, anchor_2d, direction_2d, flat_length)
 
     def _raycast(self, context, event):
         region = context.region
@@ -824,12 +876,13 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
         surface-tangent at self.start; the mirror piece's direction is
         derived fresh from it each call, not stored/reused, so it stays
         correct even if the primary direction changes mid-drag."""
-        _place_arrow(context, self.mesh_obj, _arrow_object_name(self.mesh_obj, self.piece), self.start, direction, length)
+        _place_arrow(context, self.mesh_obj, self.piece, links.ARROW_CURVED, self.start, direction, length)
         self._place_flat_preview(context, self.piece, self.start, direction)
         if commit:
-            self.piece.grain_anchor = tuple(self.start)
-            self.piece.grain_direction = tuple(direction)
-            self.piece.has_grain_direction = True
+            with suspend_updates():
+                self.piece.grain_anchor = tuple(self.start)
+                self.piece.grain_direction = tuple(direction)
+                self.piece.has_grain_direction = True
             refresh_piece_fur_full(context, self.mesh_obj, self.piece)
 
         if self.mirror_piece is not None:
@@ -838,16 +891,18 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
             _place_arrow(
                 context,
                 self.mesh_obj,
-                _arrow_object_name(self.mesh_obj, self.mirror_piece),
+                self.mirror_piece,
+                links.ARROW_CURVED,
                 self.mirror_anchor,
                 mirrored_dir,
                 length,
             )
             self._place_flat_preview(context, self.mirror_piece, self.mirror_anchor, mirrored_dir)
             if commit:
-                self.mirror_piece.grain_anchor = tuple(self.mirror_anchor)
-                self.mirror_piece.grain_direction = tuple(mirrored_dir)
-                self.mirror_piece.has_grain_direction = True
+                with suspend_updates():
+                    self.mirror_piece.grain_anchor = tuple(self.mirror_anchor)
+                    self.mirror_piece.grain_direction = tuple(mirrored_dir)
+                    self.mirror_piece.has_grain_direction = True
                 refresh_piece_fur_full(context, self.mesh_obj, self.mirror_piece)
 
     def modal(self, context, event):
@@ -1213,7 +1268,7 @@ def _fur_alignment_rotation(context, sliced_obj, psys, piece, proxy):
     return sign * angle_diff
 
 
-def _sync_fur_particle_system(context, sliced_obj, piece, density, face_fraction):
+def _sync_fur_particle_system(context, mesh_obj, sliced_obj, piece, density, face_fraction):
     existing_mod = sliced_obj.modifiers.get(FUR_MODIFIER_NAME)
     if existing_mod is not None and existing_mod.type == "PARTICLE_SYSTEM":
         mod = existing_mod
@@ -1250,7 +1305,7 @@ def _sync_fur_particle_system(context, sliced_obj, piece, density, face_fraction
     settings.use_advanced_hair = False
     settings.physics_type = "NEWTON"
 
-    flat_obj = bpy.data.objects.get(piece.flattened_object) if piece.flattened_object else None
+    flat_obj = links.flat_object(mesh_obj, piece)
     proxy = _build_flat_proxy(flat_obj) if flat_obj is not None else None
     _build_sliced_piece_uv(sliced_obj, proxy if piece.has_grain_direction else None)
 
@@ -1377,8 +1432,8 @@ def _piece_fur_modifier(mesh_obj, piece):
     """The live FUR_MODIFIER_NAME modifier for this piece, or None if the
     fur preview isn't currently shown for it - the shared "is there
     anything to even refresh" check for all three hooks below."""
-    sliced_obj = bpy.data.objects.get(f"{mesh_obj.name}.{piece.name}.sliced")
-    if sliced_obj is None or sliced_obj.type != "MESH":
+    sliced_obj = links.sliced_object(mesh_obj, piece)
+    if sliced_obj is None:
         return None, None
     mod = sliced_obj.modifiers.get(FUR_MODIFIER_NAME)
     if mod is None or mod.particle_system is None:
@@ -1429,7 +1484,7 @@ def refresh_piece_fur_full(context, mesh_obj, piece):
     if mod is None:
         return
     existing_count = mod.particle_system.settings.count or 1
-    _sync_fur_particle_system(context, sliced_obj, piece, density=existing_count, face_fraction=1.0)
+    _sync_fur_particle_system(context, mesh_obj, sliced_obj, piece, density=existing_count, face_fraction=1.0)
 
 
 class SEAMS_TO_FUR_OT_refresh_fur_preview(Operator):
@@ -1471,8 +1526,8 @@ class SEAMS_TO_FUR_OT_refresh_fur_preview(Operator):
 
         sliced_objs = []
         for piece in mesh_obj.seams_to_fur_pieces:
-            sliced_obj = bpy.data.objects.get(f"{mesh_obj.name}.{piece.name}.sliced")
-            if sliced_obj is not None and sliced_obj.type == "MESH":
+            sliced_obj = links.sliced_object(mesh_obj, piece)
+            if sliced_obj is not None:
                 sliced_objs.append((piece, sliced_obj))
 
         if not sliced_objs:
@@ -1483,7 +1538,7 @@ class SEAMS_TO_FUR_OT_refresh_fur_preview(Operator):
 
         for piece, sliced_obj in sliced_objs:
             face_fraction = len(sliced_obj.data.polygons) / total_faces
-            _sync_fur_particle_system(context, sliced_obj, piece, self.density, face_fraction)
+            _sync_fur_particle_system(context, mesh_obj, sliced_obj, piece, self.density, face_fraction)
 
         self.report(
             {"INFO"},
@@ -1507,7 +1562,7 @@ def is_fur_visible(mesh_obj):
     )
 
 
-def is_fur_stale(mesh_obj):
+def is_fur_stale(mesh_obj, signature=None):
     """True if refreshing fur right now would first need a real Sliced
     Preview rebuild (see _ensure_sliced_preview, which now shares
     preview.py's own signature-based staleness check - not just "does an
@@ -1516,7 +1571,7 @@ def is_fur_stale(mesh_obj):
     object stuck around unchanged), rather than just a cheap particle
     re-sync on an already-correct Sliced Preview."""
     prefix = preview.SLICED_COLLECTION_PREFIX
-    return not preview.is_preview_cached(mesh_obj, prefix) or preview.is_preview_stale(mesh_obj, prefix)
+    return not preview.is_preview_cached(mesh_obj, prefix) or preview.is_preview_stale(mesh_obj, prefix, signature)
 
 
 class SEAMS_TO_FUR_OT_toggle_fur_preview(Operator):
@@ -1586,8 +1641,8 @@ class SEAMS_TO_FUR_OT_clear_fur_preview(Operator):
         mesh_obj = target.resolve_mesh_obj(context)
         removed = 0
         for piece in mesh_obj.seams_to_fur_pieces:
-            sliced_obj = bpy.data.objects.get(f"{mesh_obj.name}.{piece.name}.sliced")
-            if sliced_obj is None or sliced_obj.type != "MESH":
+            sliced_obj = links.sliced_object(mesh_obj, piece)
+            if sliced_obj is None:
                 continue
             mod = sliced_obj.modifiers.get(FUR_MODIFIER_NAME)
             if mod is not None:
@@ -1620,5 +1675,7 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_run_pending_grain_fur):
+        bpy.app.timers.unregister(_run_pending_grain_fur)
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

@@ -9,7 +9,7 @@ import bpy
 from ..backends import bff
 from ..geometry import island_cache, islands
 from . import flatten as flatten_ops
-from . import preview
+from . import links, preview
 
 DISTORTION_COLLECTION_PREFIX = preview.DISTORTION_COLLECTION_PREFIX
 DISTORTION_ATTR = "seams_to_fur_distortion"
@@ -37,13 +37,6 @@ DISTORTION_AREA_RATIO_MAX = (1.0 + DISTORTION_STRETCH_LIMIT) ** 2
 DISTORTION_COMPRESSED_COLOR = (0.15, 0.35, 0.9, 1.0)
 DISTORTION_SAFE_COLOR = (0.15, 0.85, 0.15, 1.0)
 DISTORTION_STRETCHED_COLOR = (0.9, 0.15, 0.1, 1.0)
-
-
-def _distortion_collection(context, mesh_obj):
-    from . import collections
-
-    name = f"{DISTORTION_COLLECTION_PREFIX}{mesh_obj.name}"
-    return collections.get_or_create_child_collection(context, name)
 
 
 _rebuilt_this_session = False
@@ -190,11 +183,12 @@ def _smooth_distortion_to_vertices(verts_3d, faces, distortion_per_face, iterati
 
 
 def _build_distortion_piece(context, mesh_obj, piece, verts_3d, faces, distortion_per_vertex):
-    coll = _distortion_collection(context, mesh_obj)
+    coll = links.get_or_create_collection(context, DISTORTION_COLLECTION_PREFIX, mesh_obj)
     obj_name = f"{mesh_obj.name}.{piece.name}.distortion"
 
-    existing = bpy.data.objects.get(obj_name)
-    if existing is not None and existing.type == "MESH":
+    existing = links.preview_object(DISTORTION_COLLECTION_PREFIX, mesh_obj, piece)
+    if existing is not None:
+        existing.name = obj_name
         mesh = existing.data
         mesh.clear_geometry()
         obj = existing
@@ -217,14 +211,15 @@ def _build_distortion_piece(context, mesh_obj, piece, verts_3d, faces, distortio
         mesh.materials[0] = mat
 
     obj.matrix_world = mesh_obj.matrix_world.copy()
-    obj["seams_to_fur_source_object"] = mesh_obj.name
-    obj["seams_to_fur_piece_uuid"] = piece.uuid
+    links.tag(obj, mesh_obj, piece)
     return obj
 
 
-def _compute_distortion_pieces(context, mesh_obj, piece_ids=None):
+def _compute_distortion_pieces(context, mesh_obj):
     """Returns a list of errors (strings). Builds/updates one distortion
-    preview object per requested piece (default: all pieces)."""
+    preview object per piece. Raises bff.BFFError if the BFF binary is
+    missing."""
+    binary_path = bff.find_binary(flatten_ops._addon_dir())
     seam_curves = flatten_ops._find_seam_curves_for(mesh_obj)
     bm, face_island, seam_edges, island_count = flatten_ops.compute_islands(
         context, mesh_obj, seam_curves
@@ -235,31 +230,24 @@ def _compute_distortion_pieces(context, mesh_obj, piece_ids=None):
     # a following color sync reuse it instead of re-cutting.
     island_cache.store_from_islands(mesh_obj, seam_curves, bm, face_island)
 
-    binary_path = bff.find_binary(flatten_ops._addon_dir())
+    scale = flatten_ops._scale_matrix(mesh_obj)
     errors = []
 
     for piece in mesh_obj.seams_to_fur_pieces:
-        if piece_ids is not None and piece.piece_id not in piece_ids:
-            continue
-
         island_face_indices = [i for i, isl in face_island.items() if isl == piece.piece_id]
-        try:
-            islands.validate_island_topology(bm, island_face_indices)
-        except islands.TopologyError as exc:
-            errors.append(f"Piece '{piece.name}': {exc}")
-            continue
-
         verts_list, faces_local = islands.split_island_for_flatten(bm, island_face_indices, seam_edges)
+        real_verts, real_faces = flatten_ops._real_size_geometry(verts_list, faces_local, scale)
 
         try:
-            out_verts, out_faces = bff.flatten_island(binary_path, verts_list, faces_local)
-        except bff.BFFError as exc:
+            islands.validate_disk_topology(faces_local)
+            out_verts, out_faces = bff.flatten_island(binary_path, real_verts, real_faces)
+        except (bff.BFFError, islands.TopologyError) as exc:
             errors.append(f"Piece '{piece.name}': {exc}")
             continue
 
         distortion_per_face = []
         for f_idx, face in enumerate(faces_local):
-            area_3d = flatten_ops._face_area_3d(verts_list, face)
+            area_3d = flatten_ops._face_area_3d(real_verts, face)
             area_2d = flatten_ops._polygon_area_2d([out_verts[i] for i in out_faces[f_idx]])
             distortion_per_face.append(area_2d / area_3d if area_3d > 1e-12 else 1.0)
 
@@ -267,6 +255,7 @@ def _compute_distortion_pieces(context, mesh_obj, piece_ids=None):
         _build_distortion_piece(context, mesh_obj, piece, verts_list, faces_local, distortion_per_vertex)
 
     bm.free()
+    preview.stamp_signature(mesh_obj, DISTORTION_COLLECTION_PREFIX)
     return errors
 
 

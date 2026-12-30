@@ -32,8 +32,9 @@ evaluated source mesh -> flood-fill into islands (one per pattern **piece**)
   re-bakes; use `uuid`), `sample_point` (3D centroid), `offset_mm` (per-piece
   seam allowance; 0 = none), `color` (RGBA), `fur_length` (**meters**, e.g.
   1/4" = 0.00635), `grain_direction` + `grain_anchor` (3D vectors on the
-  curved surface) + `has_grain_direction`, `flattened_object` /
-  `cut_line_object` (object names), `flatten_dirty`, `error_message`,
+  curved surface) + `has_grain_direction`, `flat_object` / `cut_line`
+  (object pointers; `flattened_object` / `cut_line_object` are their names,
+  read-only), `flatten_dirty`, `error_message`,
   `seam_partners` (which piece each edge sews to - drives notches/labels).
 - Object-level: `seams_to_fur_active_piece_index`, `seams_to_fur_thickness_mm`
   (shells outward before cutting, for foam), `seams_to_fur_auto_color`,
@@ -43,6 +44,10 @@ evaluated source mesh -> flood-fill into islands (one per pattern **piece**)
   the active object, or the source mesh a selected preview/flat piece/seam
   curve points back to. **Make the source mesh active** before calling ops
   from a script, or poll fails ("context is incorrect").
+- Everything is linked by pointer or UUID (`operators/links.py`), so meshes,
+  seams and pieces can be renamed freely. Look objects up through `links`
+  (`flat_object`, `sliced_object`, `find_seam_curves`, ...), never by name.
+- Object scale counts: a mesh scaled 2x exports at twice the size.
 - Piece identity survives re-bakes by nearest-centroid matching, so settings
   stick to "the same" piece after a seam edit. `flatten_dirty` is only set
   when a piece's cut geometry actually changes (fingerprinted at bake time).
@@ -59,7 +64,7 @@ evaluated source mesh -> flood-fill into islands (one per pattern **piece**)
 | `apply_swatch_color`, `sync_piece_colors`, `set_fur_length(length_m=)` | Act on the active piece, or every piece whose object is selected. |
 | `set_grain_direction` (modal drag), `reset_grain_direction`, `reset_all_grain_directions`, `toggle_grain_arrows` | |
 | `refresh_fur_preview(density=4000)` / `toggle_fur_preview` / `clear_fur_preview` | Builds the Sliced preview + a hair particle system per piece. Refresh always ends visible. |
-| `export_svg(filepath=, seam_allowance_mm=)`, `export_dxf(...)` | `seam_allowance_mm` only fills in pieces whose own `offset_mm` is 0 - never overrides a set one. Needs METRIC (or NONE) scene units. |
+| `export_svg(filepath=, seam_allowance_mm=)`, `export_dxf(...)` | `seam_allowance_mm` only fills in pieces whose own `offset_mm` is 0 - never overrides a set one. Needs METRIC (or NONE) scene units. **Raises if any piece is outdated or failed to flatten** - run `flatten_all` first. |
 
 ## Scripting a pattern (headless or via MCP)
 
@@ -95,9 +100,10 @@ Every piece must flatten as a **topological disc**. Errors like "Island is
 not a single disk (Euler characteristic 0)", "has no boundary", or
 "non-manifold edge (shared by N faces)" mean the seam layout, not BFF:
 
-1. **Tubes need two lengthwise seams, not one.** A single seam slitting a
-   band open (both ends on other seams) leaves it a ring - only free-tipped
-   darts get split vertices. Split tubes into gores (front + back halves).
+1. **Tubes need at least one lengthwise seam.** One is enough to flatten, but
+   that seam gets no notches or partner labels (both sides are the same
+   piece), and shapes that aren't close to a cylinder distort less as two
+   gores (front + back halves).
 2. **Crossing seams must be one skeleton** sharing the crossing vertex
    (`edges=`). Crossings between separate seam objects can leave a band
    uncut.
@@ -145,7 +151,7 @@ python3 -m pytest tests/unit -q                       # bpy-free geometry/export
 rm -f /tmp/seams_to_fur-0.1.0.zip
 blender --command extension build --source-dir seams_to_fur --output-dir /tmp
 blender --command extension install-file --repo user_default --enable /tmp/seams_to_fur-0.1.0.zip
-for t in test_flatten_pipeline test_appearance test_export; do
+for t in test_flatten_pipeline test_appearance test_export test_regressions; do
   blender --background --factory-startup --python tests/headless/$t.py 2>&1 | grep -E "^FAIL|tests passed"
 done
 ```

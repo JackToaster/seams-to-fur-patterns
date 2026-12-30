@@ -11,7 +11,8 @@ operators exist to run - on every call.
 This module removes that cost. It caches, per source object, keyed by a
 cheap signature that changes whenever anything the cut depends on changes
 (the source mesh's geometry + modifier stack, each seam curve's geometry +
-modifier stack, and the material-thickness offset), the ``ref_centers`` -
+position + modifier stack, the objects those modifiers refer to, the mesh's
+scale, and the material-thickness offset), the ``ref_centers`` -
 the ``(center_xyz, island_id)`` list on the cut mesh - populated for free by
 the flatten/distortion pass that just computed it, so a following color sync
 never re-cuts.
@@ -25,7 +26,7 @@ does not survive a file reload (the first post-reload call is just a miss).
 import array
 import hashlib
 
-# source_object_name -> {"sig": str, "ref_centers": list|None}
+# source object session_uid -> {"sig": str, "ref_centers": list|None}
 _cache = {}
 
 
@@ -52,41 +53,119 @@ def _hash_mesh(h, obj):
             h.update(ebuf.tobytes())
 
 
-def _hash_modifiers(h, obj):
+# Modifier settings that only affect how the modifier is shown or listed.
+_UI_ONLY_MODIFIER_PROPS = {
+    "rna_type", "name", "type", "show_expanded", "is_active", "show_on_cage",
+    "show_in_editmode", "show_render", "use_pin_to_last", "persistent_uid",
+}
+
+
+def _hash_value(h, value):
+    if isinstance(value, float):
+        value = round(value, 6) + 0.0  # + 0.0 turns -0.0 into 0.0
+    h.update(repr(value).encode())
+
+
+def _hash_matrix(h, matrix):
+    for row in matrix:
+        for value in row:
+            h.update(b"%.5f," % (round(value, 5) + 0.0))
+
+
+def _hash_target(h, target, to_local, seen):
+    """Fold in something a modifier refers to: for an object, its shape and
+    where it sits relative to the source mesh."""
+    if not hasattr(target, "matrix_world"):
+        h.update(getattr(target, "name", "").encode())
+        return
+    if target in seen:
+        return
+    _hash_matrix(h, to_local @ target.matrix_world)
+    _hash_object(h, target, to_local, seen)
+    for spline in getattr(target.data, "splines", None) or ():
+        for point in list(spline.points) + list(spline.bezier_points):
+            for attr in ("co", "handle_left", "handle_right"):
+                for value in getattr(point, attr, ()):
+                    _hash_value(h, value)
+    if target.pose is not None:
+        for bone in target.pose.bones:
+            _hash_matrix(h, bone.matrix)
+
+
+def _hash_modifiers(h, obj, to_local, seen):
     """Fold an object's modifier stack (types + all editable settings) into h,
     so e.g. a Subdivision Surface level change or a Mirror axis toggle
     invalidates the cache even though it leaves the base mesh untouched."""
     for m in obj.modifiers:
         h.update(m.type.encode())
-        h.update(m.name.encode())
         h.update(b"\x01" if m.show_viewport else b"\x00")
         for prop in m.bl_rna.properties:
-            pid = prop.identifier
-            if pid in ("rna_type", "name", "type"):
+            if prop.identifier in _UI_ONLY_MODIFIER_PROPS:
                 continue
-            if getattr(prop, "is_readonly", False):
+            if prop.is_readonly and prop.type != "COLLECTION":
                 continue
             try:
-                val = getattr(m, pid)
-            except Exception:
+                value = getattr(m, prop.identifier)
+                if prop.type == "POINTER":
+                    if value is not None:
+                        _hash_target(h, value, to_local, seen)
+                elif prop.type == "COLLECTION":
+                    h.update(b"%d" % len(value))
+                elif getattr(prop, "is_array", False):
+                    # repr() of an array property names it, without its values.
+                    for item in value:
+                        _hash_value(h, item)
+                else:
+                    _hash_value(h, value)
+            except (AttributeError, TypeError, RuntimeError):
                 continue
-            if prop.type == "POINTER":
-                val = getattr(val, "name", None) if val is not None else None
+        if m.type == "NODES":
+            # Geometry Nodes inputs are custom properties on the modifier.
             try:
-                h.update(repr(val).encode())
-            except Exception:
+                for key in sorted(m.keys()):
+                    value = m[key]
+                    h.update(key.encode())
+                    if hasattr(value, "bl_rna"):
+                        _hash_target(h, value, to_local, seen)
+                    else:
+                        _hash_value(h, value.to_list() if hasattr(value, "to_list") else value)
+            except (AttributeError, TypeError, RuntimeError):
                 pass
 
 
+def _hash_shape_keys(h, obj):
+    keys = getattr(obj.data, "shape_keys", None)
+    for key in keys.key_blocks if keys is not None else ():
+        _hash_value(h, 0.0 if key.mute else key.value)
+
+
+def _hash_object(h, obj, to_local, seen):
+    seen.append(obj)
+    _hash_mesh(h, obj)
+    _hash_shape_keys(h, obj)
+    _hash_modifiers(h, obj, to_local, seen)
+
+
 def compute_signature(mesh_obj, seam_curves):
+    """Object positions are taken relative to the source mesh, so moving
+    everything together changes nothing, but moving one seam does. Objects'
+    matrix_world must be current - call view_layer.update() first if
+    something may have been moved by a script."""
     h = hashlib.blake2b(digest_size=16)
-    _hash_mesh(h, mesh_obj)
-    _hash_modifiers(h, mesh_obj)
-    h.update(repr(round(float(getattr(mesh_obj, "seams_to_fur_thickness_mm", 0.0)), 6)).encode())
+    to_local = mesh_obj.matrix_world.inverted_safe()
+    seen = []
+    _hash_object(h, mesh_obj, to_local, seen)
+    for value in mesh_obj.matrix_world.to_scale():
+        _hash_value(h, round(value, 5))
+    thickness_mm = getattr(mesh_obj, "seams_to_fur_thickness_mm", 0.0)
+    _hash_value(h, thickness_mm)
+    if thickness_mm:
+        import bpy
+
+        _hash_value(h, bpy.context.scene.unit_settings.scale_length)
     for c in sorted(seam_curves, key=lambda o: o.name):
-        h.update(c.name.encode())
-        _hash_mesh(h, c)
-        _hash_modifiers(h, c)
+        _hash_matrix(h, to_local @ c.matrix_world)
+        _hash_object(h, c, to_local, seen)
     return h.hexdigest()
 
 
@@ -102,7 +181,7 @@ def store_from_islands(mesh_obj, seam_curves, bm, face_island):
     """Cache the face->island mapping a flatten/distortion pass just computed,
     so a following color sync can reuse it instead of re-cutting."""
     sig = compute_signature(mesh_obj, seam_curves)
-    _cache[mesh_obj.name] = {
+    _cache[mesh_obj.session_uid] = {
         "sig": sig,
         "ref_centers": _ref_centers_from(bm, face_island),
     }
@@ -115,12 +194,12 @@ def is_cut_cached(mesh_obj, seam_curves):
     that earlier cut (e.g. a cut-preview object's existing per-face
     material assignments are still correct)."""
     sig = compute_signature(mesh_obj, seam_curves)
-    entry = _cache.get(mesh_obj.name)
+    entry = _cache.get(mesh_obj.session_uid)
     return entry is not None and entry["sig"] == sig and entry.get("ref_centers") is not None
 
 
 def invalidate(mesh_obj):
-    _cache.pop(getattr(mesh_obj, "name", mesh_obj), None)
+    _cache.pop(mesh_obj.session_uid, None)
 
 
 def clear():

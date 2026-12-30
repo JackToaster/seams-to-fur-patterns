@@ -37,18 +37,16 @@ by a `kind` enum) instead of a separate show_*/hide_* pair per kind:
 import bpy
 from bpy.types import Operator
 
-from ..geometry import islands
+from ..backends import bff
+from ..geometry import island_cache, islands
 from . import flatten as flatten_ops
-from . import target
-
-CUT_PREVIEW_COLLECTION_PREFIX = "STF Cut — "
-SLICED_COLLECTION_PREFIX = "STF Sliced — "
-# distortion.py's own preview shares this same-shape-overlap concern but
-# lives in a separate module (it predates this one) - defined here, the one
-# place hide_same_shape_previews/any_same_shape_preview_visible need a
-# single source of truth for all three, and imported back into distortion.py
-# so there's still only one definition.
-DISTORTION_COLLECTION_PREFIX = "STF Distortion — "
+from . import links, target
+from .links import (
+    CUT_PREVIEW_COLLECTION_PREFIX,
+    DISTORTION_COLLECTION_PREFIX,
+    PREVIEW_SIGNATURE_PROP,
+    SLICED_COLLECTION_PREFIX,
+)
 
 # All three occupy literally the same 3D space as the base mesh (unlike the
 # flattened pattern pieces, which live elsewhere in the scene and never
@@ -73,23 +71,14 @@ PREVIEW_KINDS = {
 
 _PREVIEW_ENUM_ITEMS = [(kind, label, "") for kind, (_prefix, label) in PREVIEW_KINDS.items()]
 
-# Stored as a custom ID-property on the preview's own collection - the
+# PREVIEW_SIGNATURE_PROP, on each preview's own collection, holds the
 # cut-input signature (island_cache.compute_signature) that was current at
 # the moment this preview was last actually (re)built, so a later refresh
 # can tell a real source change apart from "nothing to do".
-PREVIEW_SIGNATURE_PROP = "seams_to_fur_preview_signature"
-
-
-def _preview_collection(context, prefix, mesh_obj):
-    from . import collections
-
-    name = f"{prefix}{mesh_obj.name}"
-    return collections.get_or_create_child_collection(context, name)
 
 
 def _remove_preview_collection(prefix, mesh_obj):
-    name = f"{prefix}{mesh_obj.name}"
-    coll = bpy.data.collections.get(name)
+    coll = get_preview_collection(prefix, mesh_obj)
     if coll is not None:
         for obj in list(coll.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -99,7 +88,7 @@ def _remove_preview_collection(prefix, mesh_obj):
 def get_preview_collection(prefix, mesh_obj):
     """The existing collection for this preview kind, or None if a refresh
     has never (yet) built one - never creates one; that's refresh's job."""
-    return bpy.data.collections.get(f"{prefix}{mesh_obj.name}")
+    return links.get_collection(prefix, mesh_obj)
 
 
 def is_preview_cached(mesh_obj, prefix):
@@ -115,22 +104,36 @@ def is_preview_visible(mesh_obj, prefix):
     return coll is not None and len(coll.objects) > 0 and not coll.hide_viewport
 
 
-def is_preview_stale(mesh_obj, prefix):
+def is_preview_stale(mesh_obj, prefix, signature=None):
     """True if refreshing this preview right now would be a real recompute
     - either nothing is cached yet, or the source mesh/modifiers/seam
     curves/thickness have changed since the signature was last stamped onto
     this preview's collection (see PREVIEW_SIGNATURE_PROP) - as opposed to
-    a free no-op that just re-shows an already-correct cached result."""
+    a free no-op that just re-shows an already-correct cached result.
+
+    Pass signature (see source_signature) when checking several previews at
+    once: computing it reads the whole mesh."""
     coll = get_preview_collection(prefix, mesh_obj)
     if coll is None:
         return True
     stored_sig = coll.get(PREVIEW_SIGNATURE_PROP)
     if not stored_sig:
         return True
-    from ..geometry import island_cache
+    return stored_sig != (signature or source_signature(mesh_obj))
 
-    seam_curves = flatten_ops._find_seam_curves_for(mesh_obj)
-    return stored_sig != island_cache.compute_signature(mesh_obj, seam_curves)
+
+def source_signature(mesh_obj):
+    """The current cut-input signature, from data as it stands - unlike
+    flatten.current_signature this updates nothing, so it's safe in draw()."""
+    return island_cache.compute_signature(mesh_obj, links.find_seam_curves(mesh_obj))
+
+
+def stamp_signature(mesh_obj, prefix):
+    """Records that this preview now matches the cut that was just made
+    (compute_islands has just stored its signature on the mesh)."""
+    coll = get_preview_collection(prefix, mesh_obj)
+    if coll is not None:
+        coll[PREVIEW_SIGNATURE_PROP] = mesh_obj.seams_to_fur_cut_signature
 
 
 def set_collection_visible(mesh_obj, prefix, visible):
@@ -238,10 +241,11 @@ def build_cut_preview_object(context, mesh_obj, bm, seam_edges, face_island=None
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
 
-    coll = _preview_collection(context, CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    coll = links.get_or_create_collection(context, CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
     obj_name = f"{mesh_obj.name}.cut"
-    existing = bpy.data.objects.get(obj_name)
-    if existing is not None and existing.type == "MESH":
+    existing = links.preview_object(CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    if existing is not None:
+        existing.name = obj_name
         mesh = existing.data
         mesh.clear_geometry()
         while mesh.materials:
@@ -274,7 +278,8 @@ def build_cut_preview_object(context, mesh_obj, bm, seam_edges, face_island=None
 
     mesh.update()
     obj.matrix_world = mesh_obj.matrix_world.copy()
-    obj["seams_to_fur_source_object"] = mesh_obj.name
+    links.tag(obj, mesh_obj)
+    stamp_signature(mesh_obj, CUT_PREVIEW_COLLECTION_PREFIX)
     return obj
 
 
@@ -287,7 +292,7 @@ def build_sliced_preview_objects(context, mesh_obj, bm, face_island, seam_edges,
     Does not free bm; the caller owns it.
     """
     bm.faces.ensure_lookup_table()
-    coll = _preview_collection(context, SLICED_COLLECTION_PREFIX, mesh_obj)
+    coll = links.get_or_create_collection(context, SLICED_COLLECTION_PREFIX, mesh_obj)
 
     built = []
     for piece in pieces:
@@ -297,8 +302,9 @@ def build_sliced_preview_objects(context, mesh_obj, bm, face_island, seam_edges,
         verts_list, faces_local = islands.split_island_for_flatten(bm, island_face_indices, seam_edges)
 
         obj_name = f"{mesh_obj.name}.{piece.name}.sliced"
-        existing = bpy.data.objects.get(obj_name)
-        if existing is not None and existing.type == "MESH":
+        existing = links.sliced_object(mesh_obj, piece)
+        if existing is not None:
+            existing.name = obj_name
             mesh = existing.data
             mesh.clear_geometry()
             while mesh.materials:
@@ -314,9 +320,9 @@ def build_sliced_preview_objects(context, mesh_obj, bm, face_island, seam_edges,
         mesh.materials.append(get_or_create_piece_material(piece))
 
         obj.matrix_world = mesh_obj.matrix_world.copy()
-        obj["seams_to_fur_source_object"] = mesh_obj.name
-        obj["seams_to_fur_piece_uuid"] = piece.uuid
+        links.tag(obj, mesh_obj, piece)
         built.append(obj)
+    stamp_signature(mesh_obj, SLICED_COLLECTION_PREFIX)
     return built
 
 
@@ -384,14 +390,10 @@ def ensure_preview_fresh(context, mesh_obj, kind):
     if is_preview_cached(mesh_obj, prefix) and not is_preview_stale(mesh_obj, prefix):
         return []
 
-    from ..geometry import island_cache
-
-    seam_curves = flatten_ops._find_seam_curves_for(mesh_obj)
-    errors = _REBUILD_FUNCS[kind](context, mesh_obj)
-    coll = get_preview_collection(prefix, mesh_obj)
-    if coll is not None:
-        coll[PREVIEW_SIGNATURE_PROP] = island_cache.compute_signature(mesh_obj, seam_curves)
-    return errors
+    try:
+        return _REBUILD_FUNCS[kind](context, mesh_obj)
+    except (bff.BFFError, islands.TopologyError) as exc:
+        return [str(exc)]
 
 
 class SEAMS_TO_FUR_OT_refresh_preview(Operator):
@@ -427,6 +429,10 @@ class SEAMS_TO_FUR_OT_refresh_preview(Operator):
         was_fresh = is_preview_cached(mesh_obj, prefix) and not is_preview_stale(mesh_obj, prefix)
         errors = ensure_preview_fresh(context, mesh_obj, self.kind)
 
+        if not is_preview_cached(mesh_obj, prefix):
+            # Nothing to show, so don't hide the base mesh for it.
+            self.report({"ERROR"}, "; ".join(errors) or f"Nothing to show in the {label} preview")
+            return {"CANCELLED"}
         if errors:
             self.report({"WARNING"}, "; ".join(errors))
         _show_preview(context, mesh_obj, prefix)

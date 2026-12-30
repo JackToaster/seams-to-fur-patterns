@@ -16,12 +16,8 @@ seam curve object (see operators/seam_curve.py, which legitimately wants
 the raw active object - a curve skeleton, not its source).
 """
 
-import bpy
-
-from .seam_curve import SOURCE_OBJECT_PROP
-
-PREVIEW_SOURCE_PROP = "seams_to_fur_source_object"
-PIECE_UUID_PROP = "seams_to_fur_piece_uuid"
+from . import links
+from .links import PIECE_UUID_PROP
 
 
 def view_layer_active(context):
@@ -44,11 +40,9 @@ def resolve_mesh_obj(context):
     obj = view_layer_active(context)
     if obj is None:
         return None
-    source_name = obj.get(PREVIEW_SOURCE_PROP) or obj.get(SOURCE_OBJECT_PROP)
-    if source_name:
-        resolved = bpy.data.objects.get(source_name)
-        if resolved is not None and resolved.type == "MESH":
-            return resolved
+    source = links.source_mesh(obj)
+    if source is not None:
+        return source
     return obj if obj.type == "MESH" else None
 
 

@@ -6,6 +6,8 @@ pre-alignment, fabric/fur grain direction, per-piece coloring, per-edge seam
 allowance, DXF/STL export layers) can consume them without a data migration.
 """
 
+import contextlib
+
 import bpy
 from bpy.props import (
     BoolProperty,
@@ -14,9 +16,24 @@ from bpy.props import (
     FloatProperty,
     FloatVectorProperty,
     IntProperty,
+    PointerProperty,
     StringProperty,
 )
 from bpy.types import PropertyGroup
+
+_updates_suspended = False
+
+
+@contextlib.contextmanager
+def suspend_updates():
+    """Skips the live-refresh callbacks below while pieces are rewritten in
+    bulk: a half-restored piece must not redraw (or delete) its objects."""
+    global _updates_suspended
+    previous, _updates_suspended = _updates_suspended, True
+    try:
+        yield
+    finally:
+        _updates_suspended = previous
 
 
 class SeamsToFurEdgeAllowance(PropertyGroup):
@@ -75,6 +92,13 @@ class SeamsToFurPieceSettings(PropertyGroup):
         name="Name",
         default="Piece",
     )
+    def _update_offset(self, context):
+        if _updates_suspended:
+            return
+        from .operators import flatten
+
+        flatten.refresh_cut_line(context, self.id_data, self)
+
     offset_mm: FloatProperty(
         name="Offset (mm)",
         description="Grow (positive) or shrink (negative) the flattened boundary",
@@ -82,6 +106,7 @@ class SeamsToFurPieceSettings(PropertyGroup):
         soft_min=-50.0,
         soft_max=50.0,
         unit="NONE",
+        update=_update_offset,
     )
     flatten_dirty: BoolProperty(
         name="Needs Re-bake",
@@ -94,13 +119,22 @@ class SeamsToFurPieceSettings(PropertyGroup):
     # islands are recomputed - not merely the recompute itself.
     island_hash: StringProperty(options={"HIDDEN"})
     baked_island_hash: StringProperty(options={"HIDDEN"})
+    # The generated objects themselves. Read them through links.flat_object/
+    # links.cut_line, which also check that they're still in the scene and
+    # belong to this mesh.
+    flat_object: PointerProperty(type=bpy.types.Object)
+    cut_line: PointerProperty(type=bpy.types.Object)
+    # Their current names, for scripts. Files from before the pointers
+    # existed stored only these (see links.migrate).
     flattened_object: StringProperty(
         name="Flattened Object",
-        description="Name of the flat mesh Object produced by the last bake, if any",
+        description="Name of the flat mesh Object produced by the last bake, if any (read-only)",
+        get_transform=lambda self, value, _is_set: self.flat_object.name if self.flat_object else value,
     )
     cut_line_object: StringProperty(
         name="Cut Line Object",
-        description="Name of the generated offset-boundary Curve object, if offset_mm != 0",
+        description="Name of the generated offset-boundary Curve object, if offset_mm != 0 (read-only)",
+        get_transform=lambda self, value, _is_set: self.cut_line.name if self.cut_line else value,
     )
     error_message: StringProperty(
         name="Error",
@@ -125,10 +159,13 @@ class SeamsToFurPieceSettings(PropertyGroup):
         # the full per-piece material rebuild on the source mesh is
         # explicit (seams_to_fur.sync_piece_colors) since it's too heavy to run on
         # every color-drag tick.
-        flat_obj = bpy.data.objects.get(self.flattened_object) if self.flattened_object else None
+        if _updates_suspended:
+            return
+        from .operators import appearance, links
+
+        flat_obj = links.flat_object(self.id_data, self)
         if flat_obj is not None:
             flat_obj.color = self.color
-        from .operators import appearance
 
         appearance.refresh_piece_fur_color(self.id_data, self)
 
@@ -141,11 +178,19 @@ class SeamsToFurPieceSettings(PropertyGroup):
         default=(0.8, 0.8, 0.8, 1.0),
         update=_update_color,
     )
+    def _update_grain_direction(self, context):
+        if _updates_suspended or not self.has_grain_direction:
+            return
+        from .operators import appearance
+
+        appearance.refresh_grain_after_edit(context, self.id_data, self)
+
     grain_direction: FloatVectorProperty(
         name="Grain Direction",
         description="Local-space fabric/fur grain direction, tangent to the surface at grain_anchor",
         size=3,
         default=(1.0, 0.0, 0.0),
+        update=_update_grain_direction,
     )
     grain_anchor: FloatVectorProperty(
         name="Grain Anchor",
@@ -168,6 +213,8 @@ class SeamsToFurPieceSettings(PropertyGroup):
         # appearance.refresh_piece_fur_length for why that's both safe and
         # necessary here), so this stays responsive on every tick of a
         # live fur_length slider drag.
+        if _updates_suspended:
+            return
         from .operators import appearance
 
         appearance.refresh_piece_fur_length(self.id_data, self)
@@ -208,10 +255,14 @@ def register():
 
     bpy.types.Object.seams_to_fur_pieces = CollectionProperty(type=SeamsToFurPieceSettings)
     bpy.types.Object.seams_to_fur_active_piece_index = IntProperty(default=0)
+    # island_cache.compute_signature as of the last cut that updated the
+    # pieces' flatten_dirty flags. If it no longer matches, those flags
+    # can't be trusted - see export_common.export_blocker.
+    bpy.types.Object.seams_to_fur_cut_signature = StringProperty(options={"HIDDEN"})
     bpy.types.Object.seams_to_fur_thickness_mm = FloatProperty(
         name="Material Thickness (mm)",
         description=(
-            "Shells the surface outward along its normals by half this "
+            "Shells the surface outward along its normals by this full "
             "amount before cutting, so the flattened pattern accounts for "
             "material thickness (e.g. foam) rather than just the base "
             "mesh surface"
@@ -263,8 +314,10 @@ def register():
 def unregister():
     del bpy.types.Object.seams_to_fur_placement_mode
     del bpy.types.Object.seams_to_fur_show_fur_colors
+    del bpy.types.Object.seams_to_fur_auto_color
     del bpy.types.Object.seams_to_fur_grain_mirror_edit
     del bpy.types.Object.seams_to_fur_thickness_mm
+    del bpy.types.Object.seams_to_fur_cut_signature
     del bpy.types.Object.seams_to_fur_active_piece_index
     del bpy.types.Object.seams_to_fur_pieces
 

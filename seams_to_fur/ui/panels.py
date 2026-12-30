@@ -5,8 +5,7 @@ from bpy.types import Panel, UIList
 
 from ..backends import bff
 from ..fur_colors import FUR_COLOR_SWATCHES
-from ..operators import distortion, preview, target
-from ..operators.seam_curve import SOURCE_OBJECT_PROP
+from ..operators import distortion, links, preview, target
 
 
 # Session-only cache (not scene data) of the last active object we synced
@@ -105,7 +104,16 @@ def _subscribe_msgbus(*_args):
     )
 
 
-def _draw_preview_row(layout, obj, kind, icon, label):
+def _signature_if_needed(obj, kinds):
+    """The mesh's cut-input signature, computed once per draw because it
+    reads the whole mesh - or None if none of these previews exists, since
+    is_preview_stale then doesn't need it."""
+    if any(preview.is_preview_cached(obj, preview.PREVIEW_KINDS[kind][0]) for kind in kinds):
+        return preview.source_signature(obj)
+    return None
+
+
+def _draw_preview_row(layout, obj, kind, icon, label, signature):
     """One row shared by every cached preview (Cut/Sliced/Distortion, and
     Fur in the appearance panel): a refresh button (styled with .alert
     when the underlying source has actually changed since the last
@@ -116,7 +124,7 @@ def _draw_preview_row(layout, obj, kind, icon, label):
     toggle/clear."""
     cached = preview.is_preview_cached(obj, preview.PREVIEW_KINDS[kind][0])
     visible = preview.is_preview_visible(obj, preview.PREVIEW_KINDS[kind][0])
-    stale = preview.is_preview_stale(obj, preview.PREVIEW_KINDS[kind][0])
+    stale = preview.is_preview_stale(obj, preview.PREVIEW_KINDS[kind][0], signature)
 
     row = layout.row(align=True)
 
@@ -189,13 +197,14 @@ class SEAMS_TO_FUR_PT_main(Panel):
             layout.label(text="Select a mesh object", icon="INFO")
             return
 
-        source_name = raw_obj.get(SOURCE_OBJECT_PROP)
-        if source_name is not None:
+        if links.is_seam_curve(raw_obj):
             # The active object is itself a seam curve skeleton, not the
             # source mesh - Tab into Edit Mode to move/extrude/merge/delete
             # its points directly, and add modifiers (Mirror, Array, ...)
             # via the normal Modifier Properties panel.
-            layout.label(text=f"Seam curve for '{source_name}'", icon="MESH_DATA")
+            source = links.source_mesh(raw_obj)
+            label = f"Seam curve for '{source.name}'" if source is not None else "Seam curve (its mesh was deleted)"
+            layout.label(text=label, icon="MESH_DATA")
             layout.operator("seams_to_fur.mirror_seam_curve", icon="MOD_MIRROR", text="Mirror Seam Curve")
             layout.operator("seams_to_fur.refresh_seam_display", icon="FILE_REFRESH", text="Refresh Display")
             return
@@ -219,7 +228,8 @@ class SEAMS_TO_FUR_PT_main(Panel):
         settings_box = layout.box()
         settings_box.prop(obj, "seams_to_fur_thickness_mm")
         settings_box.prop(obj, "seams_to_fur_placement_mode")
-        _draw_preview_row(settings_box, obj, "DISTORTION", "SHADING_RENDERED", "Distortion")
+        signature = _signature_if_needed(obj, ("DISTORTION", "CUT", "SLICED"))
+        _draw_preview_row(settings_box, obj, "DISTORTION", "SHADING_RENDERED", "Distortion", signature)
 
         # The ramp shown here is the actual node driving the preview
         # material (see distortion.get_or_create_distortion_material) -
@@ -238,8 +248,8 @@ class SEAMS_TO_FUR_PT_main(Panel):
             legend_row.label(text="0%")
             legend_row.label(text=f"+{limit_pct:.0f}% stretched")
 
-        _draw_preview_row(settings_box, obj, "CUT", "MOD_EDGESPLIT", "Cut")
-        _draw_preview_row(settings_box, obj, "SLICED", "MOD_EXPLODE", "Sliced")
+        _draw_preview_row(settings_box, obj, "CUT", "MOD_EDGESPLIT", "Cut", signature)
+        _draw_preview_row(settings_box, obj, "SLICED", "MOD_EXPLODE", "Sliced", signature)
 
         col = layout.column()
         col.label(text="Pieces:")
@@ -350,7 +360,7 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
 
         fur_cached = appearance_ops.is_fur_cached(obj)
         fur_visible = appearance_ops.is_fur_visible(obj)
-        fur_stale = appearance_ops.is_fur_stale(obj)
+        fur_stale = appearance_ops.is_fur_stale(obj, _signature_if_needed(obj, ("SLICED",)))
 
         fur_row = fur_box.row(align=True)
         refresh_sub = fur_row.row(align=True)

@@ -23,9 +23,10 @@ from bpy.types import Operator
 from bpy_extras import view3d_utils
 
 from ..geometry import curve_display
-
-SEAM_CURVE_COLLECTION = "STF Seam Curves"
-SOURCE_OBJECT_PROP = "seams_to_fur_seam_source_object"
+from . import links
+from .links import SEAM_CURVE_COLLECTION, SEAM_SOURCE_PROP, TUBE_COLLECTION, TUBE_SUFFIX
+from .links import find_seam_curves as _find_seam_curves_for
+from .links import tube_for as _tube_object_for
 
 CLOSE_LOOP_PIXEL_RADIUS = 15
 SNAP_PIXEL_RADIUS = 20
@@ -36,13 +37,6 @@ MIN_POINT_SPACING = 1e-5
 
 SEAM_CURVE_COLOR = (1.0, 0.15, 0.05, 1.0)
 PREVIEW_POINT_RADIUS = curve_display.TUBE_RADIUS * 4
-
-# Suffix distinguishing a skeleton's visible tube companion object, e.g.
-# "SeamCurve" -> "SeamCurve.tube". Kept in its own (hidden-from-selection-
-# by-convention) collection so it doesn't clutter the outliner next to the
-# skeletons users actually edit.
-TUBE_SUFFIX = ".tube"
-TUBE_COLLECTION = "STF Seam Curve Tubes"
 
 
 def _get_or_create_collection(context, name):
@@ -92,13 +86,6 @@ def _intersect_segment_plane(a, b, plane_point, plane_normal):
     return a + (b - a) * t
 
 
-def _find_seam_curves_for(mesh_obj):
-    coll = bpy.data.collections.get(SEAM_CURVE_COLLECTION)
-    if coll is None:
-        return []
-    return [o for o in coll.objects if o.get(SOURCE_OBJECT_PROP) == mesh_obj.name]
-
-
 def _other_seam_curve_segments(context, mesh_obj, exclude_curve_obj):
     """World-space (a, b) segments from every *other* seam curve's
     evaluated geometry on this mesh, so a new curve can snap onto them
@@ -111,12 +98,6 @@ def _other_seam_curve_segments(context, mesh_obj, exclude_curve_obj):
         verts, edges = curve_display.evaluated_skeleton_geometry(obj, depsgraph)
         segments.extend((verts[a], verts[b]) for a, b in edges)
     return segments
-
-
-
-
-def _tube_object_for(curve_obj):
-    return bpy.data.objects.get(curve_obj.name + TUBE_SUFFIX)
 
 
 # curve_obj.name -> the (verts, edges) signature the tube was last rebuilt
@@ -146,7 +127,7 @@ def refresh_display(context, curve_obj, force=False):
     every subsequent pass in that cascade sees the identical skeleton
     signature, skips the rebuild, and the cascade collapses to the one
     real rebuild that was actually needed."""
-    mesh_obj = bpy.data.objects.get(curve_obj.get(SOURCE_OBJECT_PROP))
+    mesh_obj = links.source_mesh(curve_obj)
     if mesh_obj is None:
         return None
 
@@ -178,6 +159,7 @@ def refresh_display(context, curve_obj, force=False):
         tube_data.materials.append(_get_or_create_seam_curve_material())
         _get_or_create_collection(context, TUBE_COLLECTION).objects.link(tube_obj)
 
+    tube_obj[links.SEAM_CURVE_PROP] = curve_obj
     curve_display.rebuild_display(tube_obj.data, verts, edges, mesh_obj, bvh, bias_world=bias)
     _last_skeleton_signature[curve_obj.name] = signature
     return tube_obj
@@ -209,7 +191,7 @@ def create_seam_curve_object(context, mesh_obj, points, closed, name="SeamCurve"
     bm.free()
 
     curve_obj = bpy.data.objects.new(name, mesh_data)
-    curve_obj[SOURCE_OBJECT_PROP] = mesh_obj.name
+    curve_obj[SEAM_SOURCE_PROP] = mesh_obj
     _get_or_create_collection(context, SEAM_CURVE_COLLECTION).objects.link(curve_obj)
 
     refresh_display(context, curve_obj)
@@ -436,11 +418,12 @@ class SEAMS_TO_FUR_OT_draw_seam_curve(Operator):
 
         mesh_data = bpy.data.meshes.new("SeamCurve")
         self.curve_obj = bpy.data.objects.new("SeamCurve", mesh_data)
-        self.curve_obj[SOURCE_OBJECT_PROP] = self.mesh_obj.name
+        self.curve_obj[SEAM_SOURCE_PROP] = self.mesh_obj
         _get_or_create_collection(context, SEAM_CURVE_COLLECTION).objects.link(self.curve_obj)
 
         tube_data = bpy.data.meshes.new(self.curve_obj.name + TUBE_SUFFIX)
         self.tube_obj = bpy.data.objects.new(self.curve_obj.name + TUBE_SUFFIX, tube_data)
+        self.tube_obj[links.SEAM_CURVE_PROP] = self.curve_obj
         self.tube_obj.show_in_front = True
         self.tube_obj.color = SEAM_CURVE_COLOR
         tube_data.materials.append(_get_or_create_seam_curve_material())
@@ -502,8 +485,7 @@ class SEAMS_TO_FUR_OT_refresh_seam_display(Operator):
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and obj.get(SOURCE_OBJECT_PROP) is not None
+        return links.is_seam_curve(context.active_object)
 
     def execute(self, context):
         curve_obj = context.active_object
@@ -511,7 +493,7 @@ class SEAMS_TO_FUR_OT_refresh_seam_display(Operator):
         if tube_obj is None:
             self.report({"ERROR"}, "Source mesh for this seam curve no longer exists")
             return {"CANCELLED"}
-        mesh_obj = bpy.data.objects.get(curve_obj[SOURCE_OBJECT_PROP])
+        mesh_obj = links.source_mesh(curve_obj)
         for entry in mesh_obj.seams_to_fur_pieces:
             entry.flatten_dirty = True
         return {"FINISHED"}
@@ -532,12 +514,11 @@ class SEAMS_TO_FUR_OT_mirror_seam_curve(Operator):
 
     @classmethod
     def poll(cls, context):
-        obj = context.active_object
-        return obj is not None and obj.get(SOURCE_OBJECT_PROP) is not None
+        return links.is_seam_curve(context.active_object)
 
     def execute(self, context):
         curve_obj = context.active_object
-        mesh_obj = bpy.data.objects.get(curve_obj[SOURCE_OBJECT_PROP])
+        mesh_obj = links.source_mesh(curve_obj)
         if mesh_obj is None:
             self.report({"ERROR"}, "Source mesh for this seam curve no longer exists")
             return {"CANCELLED"}
@@ -550,7 +531,9 @@ class SEAMS_TO_FUR_OT_mirror_seam_curve(Operator):
         mod = curve_obj.modifiers.new(name="Mirror", type="MIRROR")
         if source_mirror_mod is not None:
             mod.use_axis = tuple(source_mirror_mod.use_axis)
-            mod.mirror_object = source_mirror_mod.mirror_object
+            # Without a mirror object, a modifier mirrors about its own
+            # object's origin. The curve's isn't the mesh's, so name the mesh.
+            mod.mirror_object = source_mirror_mod.mirror_object or mesh_obj
         else:
             mod.use_axis = (True, False, False)
             self.report(
@@ -623,7 +606,7 @@ def _refresh_display_handler(_scene, depsgraph):
         obj = update.id
         if not isinstance(obj, bpy.types.Object) or obj.type != "MESH":
             continue
-        if obj.get(SOURCE_OBJECT_PROP) is None:
+        if not links.is_seam_curve(obj):
             continue
         if not (update.is_updated_geometry or update.is_updated_transform):
             continue

@@ -2,12 +2,13 @@ from . import (
     preferences,
     properties,
 )
-from .operators import appearance, distortion, export_dxf, export_svg, flatten, preview, seam_curve
+from .operators import appearance, distortion, export_dxf, export_svg, flatten, links, preview, seam_curve
 from .ui import operators_menu, panels
 
 _modules = (
     properties,
     preferences,
+    links,
     seam_curve,
     flatten,
     distortion,

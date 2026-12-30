@@ -110,4 +110,5 @@ python3 -m pytest tests/unit/                 # bpy-free geometry/export logic
 blender --background --factory-startup --python tests/headless/test_flatten_pipeline.py
 blender --background --factory-startup --python tests/headless/test_appearance.py
 blender --background --factory-startup --python tests/headless/test_export.py
+blender --background --factory-startup --python tests/headless/test_regressions.py
 ```
