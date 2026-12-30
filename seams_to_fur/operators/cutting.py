@@ -102,6 +102,15 @@ def _hash_evaluated(digest, obj, depsgraph, edges):
         evaluated.to_mesh_clear()
 
 
+def _has_edges(curve_obj, depsgraph):
+    evaluated = curve_obj.evaluated_get(depsgraph)
+    if curve_obj.mode != "EDIT":
+        return len(evaluated.data.edges) > 0
+    count = len(evaluated.to_mesh().edges)
+    evaluated.to_mesh_clear()
+    return count > 0
+
+
 def compute_signature(mesh_obj, depsgraph):
     """Identifies everything the cut is made from: the mesh and its seams
     with all modifiers applied, and the settings that affect cutting. The
@@ -120,6 +129,8 @@ def compute_signature(mesh_obj, depsgraph):
         _hash_matrix(digest, (to_local @ point, to_local.to_3x3() @ normal))
         digest.update(b"%.6f" % merge_distance)
     for curve_obj in links.find_seam_curves(mesh_obj):
+        if not _has_edges(curve_obj, depsgraph):
+            continue  # cuts nothing, so adding one doesn't outdate anything
         _hash_matrix(digest, to_local @ curve_obj.matrix_world)
         _hash_evaluated(digest, curve_obj, depsgraph, edges=True)
     return digest.hexdigest()

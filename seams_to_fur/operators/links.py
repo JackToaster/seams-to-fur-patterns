@@ -92,6 +92,33 @@ def tube_for(curve_obj):
     return legacy if legacy is not None and SEAM_CURVE_PROP not in legacy else None
 
 
+def orphan_tubes():
+    """Display tubes whose seam has been deleted. Read-only and cheap, so
+    fine to call from a depsgraph handler."""
+    coll = bpy.data.collections.get(TUBE_COLLECTION)
+    if coll is None:
+        return []
+    orphans = []
+    for obj in coll.objects:
+        if SEAM_CURVE_PROP in obj:
+            curve_obj = obj[SEAM_CURVE_PROP]
+        elif obj.name.endswith(TUBE_SUFFIX):  # from before tubes had a pointer
+            curve_obj = bpy.data.objects.get(obj.name[: -len(TUBE_SUFFIX)])
+        else:
+            continue  # something the user put there
+        if obj.is_editable and not in_scene(curve_obj):
+            orphans.append(obj)
+    return orphans
+
+
+def remove_orphan_tubes():
+    for tube in orphan_tubes():
+        mesh = tube.data
+        bpy.data.objects.remove(tube, do_unlink=True)
+        if mesh is not None and mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+
+
 # --- Per-mesh collections ----------------------------------------------------
 
 
@@ -268,7 +295,8 @@ def ensure_own_identity(mesh_obj):
 
 
 def migrate():
-    """Converts name links from older files to pointers. Safe to repeat."""
+    """Converts name links from older files to pointers, and clears out
+    leftovers those files can contain. Safe to repeat."""
     objects = bpy.data.objects
     for obj in objects:
         if not obj.is_editable:
@@ -286,6 +314,7 @@ def migrate():
             curve_obj = objects.get(tube.name[: -len(TUBE_SUFFIX)])
             if is_seam_curve(curve_obj):
                 tube[SEAM_CURVE_PROP] = curve_obj
+    remove_orphan_tubes()
 
     for mesh_obj in objects:
         if not mesh_obj.is_editable or not mesh_obj.seams_to_fur_pieces:

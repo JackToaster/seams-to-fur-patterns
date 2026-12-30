@@ -46,7 +46,8 @@ put together.
 ## Basic workflow
 
 1. Select the source mesh, click **Draw Seam Curve**, click along the
-   surface to place a cut path (or a closed loop for a dart/patch).
+   surface to place a cut path (or a closed loop for a dart/patch). Or click
+   **Add Empty** to build one with Blender's own Edit Mode tools.
 2. **Flatten All** to run the seam → island → BFF pipeline and produce one
    flat pattern-piece object per island.
 3. Dial in **Material Thickness** and each piece's seam-allowance

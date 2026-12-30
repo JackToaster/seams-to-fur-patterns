@@ -208,7 +208,9 @@ class SEAMS_TO_FUR_PT_main(Panel):
 
         _sync_active_piece_from_selection(context, obj)
 
-        layout.operator("seams_to_fur.draw_seam_curve", icon="GREASEPENCIL", text="Draw Seam Curve")
+        seam_row = layout.row(align=True)
+        seam_row.operator("seams_to_fur.draw_seam_curve", icon="GREASEPENCIL", text="Draw Seam Curve")
+        seam_row.operator("seams_to_fur.add_empty_seam_curve", icon="ADD", text="Add Empty")
 
         settings_box = layout.box()
         settings_box.prop(obj, "seams_to_fur_thickness_mm")

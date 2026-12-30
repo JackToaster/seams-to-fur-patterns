@@ -19,11 +19,12 @@ geometry.seam_network), so anything you do to it is automatically respected.
 
 import bmesh
 import bpy
+from bpy.app.handlers import persistent
 from bpy.types import Operator
 from bpy_extras import view3d_utils
 
 from ..geometry import curve_display
-from . import links
+from . import links, target
 from .links import SEAM_CURVE_COLLECTION, SEAM_SOURCE_PROP, TUBE_COLLECTION, TUBE_SUFFIX
 from .links import find_seam_curves as _find_seam_curves_for
 from .links import tube_for as _tube_object_for
@@ -128,7 +129,8 @@ def refresh_display(context, curve_obj, force=False):
     signature, skips the rebuild, and the cascade collapses to the one
     real rebuild that was actually needed."""
     mesh_obj = links.source_mesh(curve_obj)
-    if mesh_obj is None:
+    # A deleted seam lingers in bpy.data, and mustn't get its tube back.
+    if mesh_obj is None or not links.in_scene(curve_obj):
         return None
 
     depsgraph = context.evaluated_depsgraph_get()
@@ -465,6 +467,47 @@ class SEAMS_TO_FUR_OT_draw_seam_curve(Operator):
         return {"RUNNING_MODAL"}
 
 
+class SEAMS_TO_FUR_OT_add_empty_seam_curve(Operator):
+    """Add a seam curve with no points yet and open it in Edit Mode, to build
+    it with Blender's own mesh tools. The seam follows the surface nearest to
+    its edges, so turn on face snapping to put points where you click"""
+
+    bl_idname = "seams_to_fur.add_empty_seam_curve"
+    bl_label = "Add Empty Seam Curve"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None and target.resolve_mesh_obj(context) is not None
+
+    def execute(self, context):
+        mesh_obj = target.resolve_mesh_obj(context)
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        curve_obj = create_seam_curve_object(context, mesh_obj, [], closed=False)
+        space = context.space_data
+        if space is not None and space.type == "VIEW_3D" and space.local_view is not None:
+            curve_obj.local_view_set(space, True)
+        context.view_layer.update()
+        if not curve_obj.visible_get():
+            bpy.data.objects.remove(curve_obj, do_unlink=True)
+            links.remove_orphan_tubes()
+            self.report(
+                {"ERROR"}, f"The '{SEAM_CURVE_COLLECTION}' collection is hidden - show it in the Outliner first"
+            )
+            return {"CANCELLED"}
+
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        curve_obj.select_set(True)
+        context.view_layer.objects.active = curve_obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        # Only vertex mode can add to an empty mesh and extrude from there.
+        context.tool_settings.mesh_select_mode = (True, False, False)
+        self.report({"INFO"}, "Ctrl + right-click adds points. Turn on face snapping, so they land on the surface")
+        return {"FINISHED"}
+
+
 class SEAMS_TO_FUR_OT_refresh_seam_display(Operator):
     """Rebuilds the visible tube for the active seam curve from its current
     geometry - use after editing it in Edit Mode or changing its modifiers,
@@ -536,7 +579,6 @@ class SEAMS_TO_FUR_OT_mirror_seam_curve(Operator):
 # relevant update for since the last deferred refresh ran - see
 # _refresh_display_handler's docstring for why this hand-off exists.
 _pending_refresh_names = set()
-_refresh_timer_scheduled = False
 
 
 def _run_deferred_refreshes():
@@ -546,10 +588,9 @@ def _run_deferred_refreshes():
     graph evaluation (see that function's docstring for why). Runs once
     and does not reschedule itself (returning None, not a number, is what
     tells bpy.app.timers that)."""
-    global _refresh_timer_scheduled
-    _refresh_timer_scheduled = False
     names = list(_pending_refresh_names)
     _pending_refresh_names.clear()
+    links.remove_orphan_tubes()
     for name in names:
         obj = bpy.data.objects.get(name)
         if obj is None:
@@ -561,6 +602,7 @@ def _run_deferred_refreshes():
     return None
 
 
+@persistent  # or Blender drops it when a file is opened
 def _refresh_display_handler(_scene, depsgraph):
     """Keeps each seam curve's visible tube in sync automatically as the
     user edits the skeleton in Edit Mode or changes its modifiers, instead
@@ -587,7 +629,6 @@ def _refresh_display_handler(_scene, depsgraph):
     cycle is far worse than a display that's briefly stale (use
     seams_to_fur.refresh_seam_display to force a rebuild if that ever
     happens)."""
-    global _refresh_timer_scheduled
     for update in depsgraph.updates:
         obj = update.id
         if not isinstance(obj, bpy.types.Object) or obj.type != "MESH":
@@ -598,13 +639,27 @@ def _refresh_display_handler(_scene, depsgraph):
             continue
         _pending_refresh_names.add(obj.name)
 
-    if _pending_refresh_names and not _refresh_timer_scheduled:
-        _refresh_timer_scheduled = True
+    if _pending_refresh_names or links.orphan_tubes():
+        _schedule_refresh()
+
+
+def _schedule_refresh():
+    # Asking Blender, not a flag of our own: opening a file cancels timers.
+    if not bpy.app.timers.is_registered(_run_deferred_refreshes):
         bpy.app.timers.register(_run_deferred_refreshes, first_interval=0.0)
+
+
+@persistent
+def _undo_handler(*_args):
+    """Undo steps are saved just before a deleted seam's tube is cleaned up,
+    so going back to one brings the tube back without its seam."""
+    if links.orphan_tubes():
+        _schedule_refresh()
 
 
 _classes = (
     SEAMS_TO_FUR_OT_draw_seam_curve,
+    SEAMS_TO_FUR_OT_add_empty_seam_curve,
     SEAMS_TO_FUR_OT_refresh_seam_display,
     SEAMS_TO_FUR_OT_mirror_seam_curve,
 )
@@ -615,9 +670,15 @@ def register():
         bpy.utils.register_class(cls)
     if _refresh_display_handler not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_refresh_display_handler)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_handler not in handlers:
+            handlers.append(_undo_handler)
 
 
 def unregister():
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undo_handler in handlers:
+            handlers.remove(_undo_handler)
     if _refresh_display_handler in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_refresh_display_handler)
     if bpy.app.timers.is_registered(_run_deferred_refreshes):

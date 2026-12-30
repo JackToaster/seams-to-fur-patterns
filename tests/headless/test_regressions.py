@@ -995,6 +995,70 @@ def test_seam_along_mesh_edge():
     assert _count_pieces(sheet, [main, branch]) == 3
 
 
+@test("deleting a seam takes its display tube with it, and leaves other seams' tubes alone")
+def test_deleted_seam_takes_its_tube():
+    _export, _flatten, links, _preview, seam_curve = _modules()
+    mesh_obj = _grid()
+    doomed, kept = _seam(mesh_obj, 0.0), _seam(mesh_obj, 0.4)
+    doomed_tube, kept_tube = links.tube_for(doomed).name, links.tube_for(kept).name
+    assert not links.orphan_tubes()
+
+    # What the viewport's delete does: out of the scene, still in bpy.data.
+    with bpy.context.temp_override(selected_objects=[doomed], selected_ids=[doomed]):
+        bpy.ops.object.delete()
+    assert [t.name for t in links.orphan_tubes()] == [doomed_tube]
+    assert bpy.app.timers.is_registered(seam_curve._run_deferred_refreshes), "nothing noticed the delete"
+    seam_curve._run_deferred_refreshes()
+    assert doomed_tube not in bpy.data.objects and kept_tube in bpy.data.objects
+
+
+@test("tubes left behind in a saved file are removed on load, and the display handlers survive it")
+def test_leftover_tubes_removed_on_load():
+    _export, _flatten, links, _preview, seam_curve = _modules()
+    mesh_obj = _grid()
+    gone, kept, old = _seam(mesh_obj, 0.0), _seam(mesh_obj, 0.4), _seam(mesh_obj, -0.4)
+    names = [links.tube_for(c).name for c in (gone, kept, old)]
+    del links.tube_for(old)[links.SEAM_CURVE_PROP]  # as older versions saved it
+    mine = bpy.data.objects.new("mine", None)
+    bpy.data.collections[links.TUBE_COLLECTION].objects.link(mine)
+    bpy.data.objects.remove(gone)
+    bpy.data.objects.remove(old)
+    path = str(Path(tempfile.mkdtemp()) / "x.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    assert [name in bpy.data.objects for name in names] == [False, True, False]
+    assert "mine" in bpy.data.objects
+    handlers = bpy.app.handlers
+    assert seam_curve._refresh_display_handler in handlers.depsgraph_update_post
+    assert seam_curve._undo_handler in handlers.undo_post and seam_curve._undo_handler in handlers.redo_post
+
+
+@test("an empty seam curve opens in Edit Mode, changes nothing, and cuts once it has edges")
+def test_add_empty_seam_curve():
+    import bmesh
+
+    _export, _flatten, links, _preview, _seam_curve = _modules()
+    mesh_obj = _grid()
+    _flatten_all(mesh_obj)
+    bpy.context.view_layer.objects.active = mesh_obj
+    assert bpy.ops.seams_to_fur.add_empty_seam_curve() == {"FINISHED"}
+    curve = bpy.context.active_object
+    assert curve.mode == "EDIT" and not curve.data.vertices and links.source_mesh(curve) == mesh_obj
+    assert bpy.context.selected_objects == [curve]
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert _export_error(mesh_obj) is None, "an empty seam must not count as a change"
+    bpy.context.view_layer.objects.active = curve
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(curve.data)
+    size = max(mesh_obj.dimensions)
+    bm.edges.new([bm.verts.new((0.0, y, 0.0)) for y in (-size, size)])
+    bmesh.update_edit_mesh(curve.data)
+    assert _export_error(mesh_obj) is not None
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert len(_flatten_all(mesh_obj)) == 2
+
+
 def run_all():
     bpy.ops.preferences.addon_enable(module=ADDON_MODULE)
 

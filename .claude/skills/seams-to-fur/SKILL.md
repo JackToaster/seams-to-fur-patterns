@@ -62,6 +62,7 @@ evaluated source mesh once -> flood-fill into islands (one per pattern **piece**
 | Op | Notes |
 |---|---|
 | `draw_seam_curve` | Interactive modal (click points on the surface; snaps to mesh boundary / other seams / mirror plane). Not scriptable - use `create_seam_curve_object` below. |
+| `add_empty_seam_curve` | New seam with no points, opened in Edit Mode. |
 | `mirror_seam_curve`, `refresh_seam_display` | Mirror-modifier seams; force tube display rebuild. |
 | `flatten_all`, `flatten_piece` | Flatten outdated pieces / the active piece. Raises RuntimeError with per-piece reasons on topology failure. |
 | `reset_placement` | Undo manual moves of a flat piece. |
