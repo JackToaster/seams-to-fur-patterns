@@ -2,18 +2,20 @@ from . import (
     preferences,
     properties,
 )
-from .operators import appearance, distortion, export_dxf, export_svg, flatten, links, preview, seam_curve
+from .operators import color, cutting, export_dxf, export_svg, flatten, fur, grain, links, preview, seam_curve
 from .ui import operators_menu, panels
 
 _modules = (
     properties,
     preferences,
     links,
+    cutting,
     seam_curve,
     flatten,
-    distortion,
     preview,
-    appearance,
+    color,
+    grain,
+    fur,
     export_svg,
     export_dxf,
     panels,

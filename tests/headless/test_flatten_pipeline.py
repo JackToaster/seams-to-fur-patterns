@@ -289,7 +289,7 @@ def test_partial_rebake_only_touches_edited_piece():
     )
 
 
-@test("recomputing islands without changing a piece (e.g. a fur preview refresh) leaves it clean; editing the mesh dirties only the affected piece")
+@test("cutting again without changing a piece leaves it clean; editing the mesh makes only the affected piece outdated")
 def test_dirty_flag_tracks_actual_geometry_changes():
     _clean_scene()
     bpy.ops.mesh.primitive_cube_add(size=1.0)
@@ -305,12 +305,16 @@ def test_dirty_flag_tracks_actual_geometry_changes():
     assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
     assert not any(p.flatten_dirty for p in mesh_obj.seams_to_fur_pieces), "expected every piece clean right after Flatten All"
 
-    # Refreshing the fur preview re-runs the whole island pipeline, but
-    # nothing about either piece changed - it used to mark every piece as
-    # needing a re-bake anyway (confirmed live, on the bundled example).
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    from bl_ext.user_default.seams_to_fur.operators import cutting, pieces
+
+    def recut():
+        cutting._cuts.clear()
+        mesh_obj.seams_to_fur_cut_signature = ""
+        pieces.sync(mesh_obj, cutting.get_cut(bpy.context, mesh_obj))
+
+    recut()
     dirty = [p.name for p in mesh_obj.seams_to_fur_pieces if p.flatten_dirty]
-    assert not dirty, f"a preview refresh marked unchanged pieces dirty: {dirty}"
+    assert not dirty, f"cutting again made unchanged pieces outdated: {dirty}"
 
     # Reshaping the source mesh away from the seam must still dirty the
     # piece it actually changed (the bottom/sides), and only that one.
@@ -321,7 +325,7 @@ def test_dirty_flag_tracks_actual_geometry_changes():
             v.co.z -= 0.2
     mesh_obj.data.update()
     bpy.context.view_layer.objects.active = mesh_obj
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    recut()
     states = {p.name: p.flatten_dirty for p in mesh_obj.seams_to_fur_pieces}
     assert not states[small_name], f"the untouched top piece was marked dirty: {states}"
     assert any(dirty for name, dirty in states.items() if name != small_name), (
@@ -615,7 +619,7 @@ def test_svg_export():
 def test_material_thickness_offset():
     _clean_scene()
     # Tests the shell-offset mechanism itself (geometry.flatten's
-    # _evaluated_bmesh) directly, rather than round-tripping through the
+    # cutting._sized_bmesh) directly, rather than round-tripping through the
     # full flatten -> BFF -> piece-uuid-tracking -> area-rescale pipeline:
     # that higher-level path has its own, separate flakiness unrelated to
     # material thickness (an explicit area-correction rescale in
@@ -628,15 +632,17 @@ def test_material_thickness_offset():
     mesh_obj = bpy.context.active_object
     mesh_obj.name = "Sphere"
 
-    from bl_ext.user_default.seams_to_fur.operators import flatten as flatten_ops
+    from bl_ext.user_default.seams_to_fur.operators import cutting
 
     mesh_obj.seams_to_fur_thickness_mm = 0.0
-    bm = flatten_ops._evaluated_bmesh(bpy.context, mesh_obj)
+    bpy.context.view_layer.update()
+    bm = cutting._sized_bmesh(bpy.context, mesh_obj, cutting.scale_matrix(mesh_obj))
     base_radius = sum(v.co.length for v in bm.verts) / len(bm.verts)
     bm.free()
 
     mesh_obj.seams_to_fur_thickness_mm = 50.0  # 5% of the sphere's own radius
-    bm = flatten_ops._evaluated_bmesh(bpy.context, mesh_obj)
+    bpy.context.view_layer.update()
+    bm = cutting._sized_bmesh(bpy.context, mesh_obj, cutting.scale_matrix(mesh_obj))
     thick_radius = sum(v.co.length for v in bm.verts) / len(bm.verts)
     bm.free()
 
@@ -695,12 +701,13 @@ def test_distortion_preview():
     _add_seam_curve_for(mesh_obj, [centroid + (p - centroid) * 0.6 for p in world_pts])
 
     bpy.context.view_layer.objects.active = mesh_obj
-    result = bpy.ops.seams_to_fur.refresh_preview(kind="DISTORTION")
+    assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
+    result = bpy.ops.seams_to_fur.show_preview(mode="DISTORTION")
     assert result == {"FINISHED"}, f"expected FINISHED, got {result}"
 
-    from bl_ext.user_default.seams_to_fur.operators import distortion as distortion_ops
+    from bl_ext.user_default.seams_to_fur.operators import distortion as distortion_ops, links
 
-    coll = bpy.data.collections.get(f"{distortion_ops.DISTORTION_COLLECTION_PREFIX}Cube")
+    coll = bpy.data.collections.get(f"{links.PREVIEW_COLLECTION_PREFIX}Cube")
     assert coll is not None, "expected a distortion preview collection"
     assert len(coll.objects) == len(mesh_obj.seams_to_fur_pieces)
 
@@ -710,21 +717,21 @@ def test_distortion_preview():
     )
     assert distortion_ops.DISTORTION_ATTR in obj.data.attributes
 
-    assert bpy.ops.seams_to_fur.clear_preview(kind="DISTORTION") == {"FINISHED"}
-    assert bpy.data.collections.get(f"{distortion_ops.DISTORTION_COLLECTION_PREFIX}Cube") is None
+    assert bpy.ops.seams_to_fur.clear_preview() == {"FINISHED"}
+    assert bpy.data.collections.get(f"{links.PREVIEW_COLLECTION_PREFIX}Cube") is None
 
 
 @test("distortion preview hides the always-in-front seam-curve tube overlay while shown, restores it when hidden")
 def test_distortion_preview_hides_seam_tube():
     # The seam-curve "tube" display (an always show_in_front beveled mesh
     # tracing every drawn seam - see seam_curve.refresh_display) stayed
-    # visible regardless of which same-shape preview was active, drawing a
+    # visible regardless of which 3D preview was active, drawing a
     # bright, always-on-top line tracing every piece boundary - an
     # unrelated overlay worth keeping out of the way of any same-shape
     # preview, distortion or otherwise (this is not what caused the
     # distortion preview's own pale-ring artifact - that was a flat-per-
     # face-shading issue, fixed by smoothing the color to per-vertex - see
-    # distortion._smooth_distortion_to_vertices).
+    # distortion._smoothed_to_vertices).
     _clean_scene()
     bpy.ops.mesh.primitive_cube_add(size=1.0, location=(3.0, 0.0, 0.0))
     mesh_obj = bpy.context.active_object
@@ -742,42 +749,29 @@ def test_distortion_preview_hides_seam_tube():
     assert tube_obj.visible_get(), "tube should start out visible"
 
     bpy.context.view_layer.objects.active = mesh_obj
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="DISTORTION") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="DISTORTION") == {"FINISHED"}
     assert not tube_obj.visible_get(), "seam tube should be hidden while the distortion preview is shown"
 
-    assert bpy.ops.seams_to_fur.clear_preview(kind="DISTORTION") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.clear_preview() == {"FINISHED"}
     assert tube_obj.visible_get(), "seam tube should be restored once the distortion preview is hidden"
 
 
 @test("re-bake creating a new piece never produces duplicate default names (Bug 2)")
 def test_new_pieces_get_unique_names():
-    import bmesh
-
     _clean_scene()
     bpy.ops.mesh.primitive_plane_add(size=1.0)
     mesh_obj = bpy.context.active_object
     mesh_obj.name = "Host"
 
-    from bl_ext.user_default.seams_to_fur.geometry import islands
+    from bl_ext.user_default.seams_to_fur.operators import cutting, pieces
 
-    def make_bm(centers_x):
-        """One unit quad per island, centered near each x, so each island's
-        3D centroid lands at a controllable, well-separated position."""
-        bm = bmesh.new()
-        faces = []
-        for x in centers_x:
-            vs = [bm.verts.new((x + dx, dy, 0.0)) for dx, dy in [(0, 0), (1, 0), (1, 1), (0, 1)]]
-            faces.append(bm.faces.new(vs))
-        bm.faces.index_update()
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        face_island = {f.index: isl for isl, f in enumerate(faces)}
-        return bm, face_island
+    def make_cut(signature, centers_x):
+        """One island per x, so each one's position is controllable."""
+        made = [cutting.Island([], [], (x + 0.5, 0.5, 0.0), f"{x}") for x in centers_x]
+        return cutting.Cut(signature, made, {}, mathutils.Matrix.Identity(3), False)
 
     # Bake 1: two islands -> "Piece 1" @x~0.5, "Piece 2" @x~10.5.
-    bm, face_island = make_bm([0.0, 10.0])
-    islands.sync_piece_settings(mesh_obj, bm, face_island, 2)
-    bm.free()
+    pieces.sync(mesh_obj, make_cut("1", [0.0, 10.0]))
     assert [p.name for p in mesh_obj.seams_to_fur_pieces] == ["Piece 1", "Piece 2"]
 
     # Bake 2: three islands positioned so greedy centroid matching keeps the
@@ -785,9 +779,7 @@ def test_new_pieces_get_unique_names():
     # near x~0.5), leaving island 1 (far away, x~500.5) as a genuinely NEW
     # piece. Old logic named a new piece "Piece {island_id + 1}" = "Piece 2",
     # colliding with the retained "Piece 2".
-    bm, face_island = make_bm([10.0, 500.0, 0.0])
-    islands.sync_piece_settings(mesh_obj, bm, face_island, 3)
-    bm.free()
+    pieces.sync(mesh_obj, make_cut("2", [10.0, 500.0, 0.0]))
 
     names = [p.name for p in mesh_obj.seams_to_fur_pieces]
     assert len(mesh_obj.seams_to_fur_pieces) == 3, f"expected 3 pieces, got {len(names)}"
@@ -812,18 +804,18 @@ def test_collections_nest_under_shared_root():
     bpy.context.view_layer.objects.active = mesh_obj
     assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="DISTORTION") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="DISTORTION") == {"FINISHED"}
 
     piece = mesh_obj.seams_to_fur_pieces[0]
     mesh_obj.seams_to_fur_active_piece_index = 0
-    from bl_ext.user_default.seams_to_fur.operators import appearance, collections as coll_ops, preview
+    from bl_ext.user_default.seams_to_fur.operators import collections as coll_ops, grain, preview
 
     piece.grain_direction = (0.0, 1.0, 0.0)
     piece.grain_anchor = (0.1, 0.1, 0.0)
     piece.has_grain_direction = True
-    appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
 
     root = bpy.data.collections.get(coll_ops.ROOT_COLLECTION_NAME)
     assert root is not None, "expected the shared root collection to exist"
@@ -834,9 +826,7 @@ def test_collections_nest_under_shared_root():
         "STF Seam Curves",
         "STF Seam Curve Tubes",
         "STF Pattern — Cube",
-        f"{preview.CUT_PREVIEW_COLLECTION_PREFIX}Cube",
-        f"{preview.SLICED_COLLECTION_PREFIX}Cube",
-        f"{preview.DISTORTION_COLLECTION_PREFIX}Cube",
+        f"{preview.PREVIEW_COLLECTION_PREFIX}Cube",
         "STF Grain Directions",
     ]
     for name in expected:
@@ -893,7 +883,7 @@ def test_flatten_background_stages_via_thread_pool():
         for piece_uuid, future in futures:
             piece_results[piece_uuid] = (future.result(), None)
 
-    errors = flatten_ops._flatten_finish(context, mesh_obj, state, piece_results)
+    errors = flatten_ops._flatten_finish(context, state, piece_results)
     assert not errors, f"expected no errors, got {errors}"
 
     assert len(mesh_obj.seams_to_fur_pieces) == 2

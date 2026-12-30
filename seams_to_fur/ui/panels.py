@@ -5,7 +5,7 @@ from bpy.types import Panel, UIList
 
 from ..backends import bff
 from ..fur_colors import FUR_COLOR_SWATCHES
-from ..operators import distortion, links, preview, target
+from ..operators import cutting, distortion, grain, links, pieces, preview, target
 
 
 # Session-only cache (not scene data) of the last active object we synced
@@ -40,8 +40,8 @@ def _get_fur_color_previews():
 
 
 def _sync_from_object(context, raw_obj):
-    """Selecting a piece's object in the viewport (Sliced/Distortion
-    Preview, or a flattened pattern piece) selects the same piece in the
+    """Selecting a piece's object in the viewport (in the 3D
+    preview, or a flattened pattern piece) selects the same piece in the
     Pieces list, so e.g. the grain direction / fur length fields update to
     match what's actually selected. Only re-syncs when the active object
     itself just changed, tracked via a session-only cache - otherwise this
@@ -71,7 +71,7 @@ def _sync_active_piece_from_selection(context, mesh_obj):
 
     Reads target.view_layer_active(context), not context.active_object -
     the two differ once the active object is hidden (confirmed live: a
-    preview's refresh/toggle hides the base mesh, and context.active_object
+    3D preview hides the base mesh, and context.active_object
     then goes None even though the view layer's active pointer still holds
     it - see that function's docstring)."""
     _sync_from_object(context, target.view_layer_active(context))
@@ -104,46 +104,31 @@ def _subscribe_msgbus(*_args):
     )
 
 
-def _signature_if_needed(obj, kinds):
-    """The mesh's cut-input signature, computed once per draw because it
-    reads the whole mesh - or None if none of these previews exists, since
-    is_preview_stale then doesn't need it."""
-    if any(preview.is_preview_cached(obj, preview.PREVIEW_KINDS[kind][0]) for kind in kinds):
-        return preview.source_signature(obj)
-    return None
+def _draw_preview(layout, obj, signature):
+    """One button per way of showing the 3D preview (red if clicking it means
+    cutting the mesh again), then show/hide and delete."""
+    built = preview.is_built(obj)
+    visible = built and preview.is_visible(obj)
+    column = layout.column(align=True)
+    column.label(text="3D Preview:")
+    row = column.row(align=True)
+    modes = row.row(align=True)
+    modes.alert = signature is not None and built and preview.is_stale(obj, signature)
+    for mode, (label, _description) in preview.MODES.items():
+        shown = visible and obj.seams_to_fur_preview_mode == mode
+        modes.operator("seams_to_fur.show_preview", text=label, depress=shown).mode = mode
+    row.operator("seams_to_fur.toggle_preview", icon="HIDE_OFF" if visible else "HIDE_ON", text="")
+    row.operator("seams_to_fur.clear_preview", icon="X", text="")
 
-
-def _draw_preview_row(layout, obj, kind, icon, label, signature):
-    """One row shared by every cached preview (Cut/Sliced/Distortion, and
-    Fur in the appearance panel): a refresh button (styled with .alert
-    when the underlying source has actually changed since the last
-    refresh, i.e. clicking it would trigger a real recompute rather than
-    a free no-op that just re-shows what's already cached), then a
-    toggle-visibility button and a clear ("X") button, both greyed out
-    until a refresh has actually cached something for this kind to
-    toggle/clear."""
-    cached = preview.is_preview_cached(obj, preview.PREVIEW_KINDS[kind][0])
-    visible = preview.is_preview_visible(obj, preview.PREVIEW_KINDS[kind][0])
-    stale = preview.is_preview_stale(obj, preview.PREVIEW_KINDS[kind][0], signature)
-
-    row = layout.row(align=True)
-
-    refresh_sub = row.row(align=True)
-    refresh_sub.alert = stale
-    op = refresh_sub.operator("seams_to_fur.refresh_preview", icon=icon, text=label)
-    op.kind = kind
-
-    toggle_sub = row.row(align=True)
-    toggle_sub.enabled = cached
-    op = toggle_sub.operator(
-        "seams_to_fur.toggle_preview", icon="HIDE_OFF" if visible else "HIDE_ON", text=""
-    )
-    op.kind = kind
-
-    clear_sub = row.row(align=True)
-    clear_sub.enabled = cached
-    op = clear_sub.operator("seams_to_fur.clear_preview", icon="X", text="")
-    op.kind = kind
+    # Read-only: draw() must never create or change the material itself.
+    ramp = distortion.existing_ramp() if visible and obj.seams_to_fur_preview_mode == "DISTORTION" else None
+    if ramp is not None:
+        column.template_color_ramp(ramp, "color_ramp", expand=False)
+        legend = column.row(align=True)
+        limit = distortion.DISTORTION_STRETCH_LIMIT * 100.0
+        legend.label(text=f"-{limit:.0f}% bunched")
+        legend.label(text="0%")
+        legend.label(text=f"+{limit:.0f}% stretched")
 
 
 class SEAMS_TO_FUR_UL_pieces(UIList):
@@ -152,7 +137,7 @@ class SEAMS_TO_FUR_UL_pieces(UIList):
         row.prop(item, "name", text="", emboss=False, icon="MESH_DATA")
         if item.error_message:
             row.label(text="", icon="ERROR")
-        elif item.flatten_dirty:
+        elif pieces.is_outdated(data, item):
             row.label(text="", icon="FILE_REFRESH")
         row.prop(item, "offset_mm", text="")
         row.prop(item, "color", text="")
@@ -169,7 +154,7 @@ class SEAMS_TO_FUR_PT_main(Panel):
         layout = self.layout
         # target.view_layer_active(context), not context.active_object -
         # the two differ once the active object is hidden (confirmed live:
-        # showing a same-shape preview hides the base mesh, and
+        # showing the 3D preview hides the base mesh, and
         # context.active_object then goes None even though the view
         # layer's active pointer still holds it - see that function's
         # docstring). Using the raw pointer is what keeps this panel from
@@ -209,8 +194,8 @@ class SEAMS_TO_FUR_PT_main(Panel):
             layout.operator("seams_to_fur.refresh_seam_display", icon="FILE_REFRESH", text="Refresh Display")
             return
 
-        # Resolves any Seams to Fur Patterns-generated object (cut/sliced/distortion
-        # preview, flattened pattern piece) the user clicked on back to its
+        # Resolves any Seams to Fur Patterns-generated object (3D preview,
+        # flattened pattern piece) the user clicked on back to its
         # source mesh, so these controls stay put instead of disappearing
         # the moment the user clicks something other than the base mesh.
         obj = target.resolve_mesh_obj(context)
@@ -228,28 +213,9 @@ class SEAMS_TO_FUR_PT_main(Panel):
         settings_box = layout.box()
         settings_box.prop(obj, "seams_to_fur_thickness_mm")
         settings_box.prop(obj, "seams_to_fur_placement_mode")
-        signature = _signature_if_needed(obj, ("DISTORTION", "CUT", "SLICED"))
-        _draw_preview_row(settings_box, obj, "DISTORTION", "SHADING_RENDERED", "Distortion", signature)
-
-        # The ramp shown here is the actual node driving the preview
-        # material (see distortion.get_or_create_distortion_material) -
-        # not a separately hand-drawn approximation - so it can't drift
-        # out of sync with what's actually rendered. Uses the read-only
-        # getter - draw() must never create/mutate the material itself
-        # (see that function's docstring for why) - so the legend simply
-        # stays hidden until a Distortion refresh has actually built it.
-        _distortion_mat, _distortion_ramp = distortion.get_distortion_material_if_exists()
-        if _distortion_ramp is not None:
-            legend_col = settings_box.column(align=True)
-            legend_col.template_color_ramp(_distortion_ramp, "color_ramp", expand=False)
-            legend_row = legend_col.row(align=True)
-            limit_pct = distortion.DISTORTION_STRETCH_LIMIT * 100.0
-            legend_row.label(text=f"-{limit_pct:.0f}% bunched")
-            legend_row.label(text="0%")
-            legend_row.label(text=f"+{limit_pct:.0f}% stretched")
-
-        _draw_preview_row(settings_box, obj, "CUT", "MOD_EDGESPLIT", "Cut", signature)
-        _draw_preview_row(settings_box, obj, "SLICED", "MOD_EXPLODE", "Sliced", signature)
+        # None while editing, when it can't be known.
+        signature = cutting.signature_for_drawing(context, obj)
+        _draw_preview(settings_box, obj, signature)
 
         col = layout.column()
         col.label(text="Pieces:")
@@ -278,6 +244,9 @@ class SEAMS_TO_FUR_PT_main(Panel):
         row.operator("seams_to_fur.flatten_piece", icon="FILE_REFRESH")
         row.operator("seams_to_fur.reset_placement", icon="LOOP_BACK")
 
+        changed = signature not in (None, obj.seams_to_fur_cut_signature)
+        if changed and obj.seams_to_fur_pieces:
+            layout.label(text="Changed since the last flatten", icon="FILE_REFRESH")
         layout.operator("seams_to_fur.flatten_all", icon="MOD_TRIANGULATE")
         layout.separator()
         export_row = layout.row(align=True)
@@ -326,20 +295,18 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
                 op = grid.operator("seams_to_fur.apply_swatch_color", text=name, icon_value=pcoll[name].icon_id)
                 op.color = color
 
-        from ..operators import appearance as appearance_ops
-
         grain_row = layout.row(align=True)
         grain_row.operator("seams_to_fur.set_grain_direction", icon="EMPTY_SINGLE_ARROW")
         grain_row.prop(obj, "seams_to_fur_grain_mirror_edit", icon="MOD_MIRROR", text="", toggle=True)
 
         arrows_visible_sub = grain_row.row(align=True)
-        arrows_visible_sub.enabled = appearance_ops.grain_arrows_exist()
+        arrows_visible_sub.enabled = grain.grain_arrows_exist()
         arrows_visible_sub.operator(
             "seams_to_fur.toggle_grain_arrows",
-            icon="HIDE_OFF" if appearance_ops.grain_arrows_visible() else "HIDE_ON",
+            icon="HIDE_OFF" if grain.grain_arrows_visible() else "HIDE_ON",
             text="",
         )
-        layout.label(text="Click a piece in the Sliced Preview, then drag", icon="INFO")
+        layout.label(text="Click a piece in the 3D preview, then drag", icon="INFO")
 
         reset_row = layout.row(align=True)
         reset_row.operator("seams_to_fur.reset_grain_direction", icon="X", text="Reset")
@@ -353,29 +320,6 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
             for label, inches in (('2"', 2.0), ('1.5"', 1.5), ('1"', 1.0), ('0.5"', 0.5), ('0.25"', 0.25)):
                 length_op = length_row.operator("seams_to_fur.set_fur_length", text=label)
                 length_op.length_m = inches * 0.0254
-
-        layout.separator()
-        fur_box = layout.box()
-        fur_box.label(text="Fur / Hair Preview", icon="OUTLINER_OB_CURVES")
-
-        fur_cached = appearance_ops.is_fur_cached(obj)
-        fur_visible = appearance_ops.is_fur_visible(obj)
-        fur_stale = appearance_ops.is_fur_stale(obj, _signature_if_needed(obj, ("SLICED",)))
-
-        fur_row = fur_box.row(align=True)
-        refresh_sub = fur_row.row(align=True)
-        refresh_sub.alert = fur_stale
-        refresh_sub.operator("seams_to_fur.refresh_fur_preview", icon="PARTICLES")
-
-        toggle_sub = fur_row.row(align=True)
-        toggle_sub.enabled = fur_cached
-        toggle_sub.operator(
-            "seams_to_fur.toggle_fur_preview", icon="HIDE_OFF" if fur_visible else "HIDE_ON", text=""
-        )
-
-        clear_sub = fur_row.row(align=True)
-        clear_sub.enabled = fur_cached
-        clear_sub.operator("seams_to_fur.clear_fur_preview", icon="X", text="")
 
 
 _classes = (

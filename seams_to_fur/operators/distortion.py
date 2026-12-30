@@ -1,17 +1,17 @@
-"""In-place distortion preview: shows each piece at its original 3D
-position/shape (post material-thickness offset), colored by how much each
-face had to stretch or compress to flatten - a quick visual sanity check of
-where a pattern will pull or bunch, without leaving the curved model view.
+"""Distortion: how much each part of a piece had to stretch or compress to
+become flat - a quick visual check of where a pattern will pull or bunch.
+
+Read straight from the flattened pieces: a flat face and the matching face
+of the 3D piece object are the same bit of fabric, so the ratio of their
+areas is the distortion. One of the 3D preview's display modes - see
+operators.preview.
 """
 
 import bpy
+import numpy as np
 
-from ..backends import bff
-from ..geometry import island_cache, islands
-from . import flatten as flatten_ops
-from . import links, preview
+from . import cutting, links
 
-DISTORTION_COLLECTION_PREFIX = preview.DISTORTION_COLLECTION_PREFIX
 DISTORTION_ATTR = "seams_to_fur_distortion"
 DISTORTION_MATERIAL = "STF Distortion Preview"
 
@@ -42,54 +42,27 @@ DISTORTION_STRETCHED_COLOR = (0.9, 0.15, 0.1, 1.0)
 _rebuilt_this_session = False
 
 
-def get_distortion_material_if_exists():
-    """Read-only counterpart to get_or_create_distortion_material() below -
-    never creates or mutates the material, so it's the only one of the two
-    safe to call from Panel.draw() (see that function's docstring: even a
-    once-per-session mutation raised "Writing to ID classes in this
-    context is not allowed" when it happened to land on a draw() call, on
-    Blender versions that enforce that restriction - confirmed live).
-    Returns (None, None) if the distortion preview has never been built
-    yet this session; the panel's legend just stays hidden until then."""
-    mat = bpy.data.materials.get(DISTORTION_MATERIAL)
-    if mat is None or not mat.use_nodes or mat.node_tree is None:
-        return None, None
-    return mat, mat.node_tree.nodes.get("Color Ramp")
+def existing_ramp():
+    """The color ramp node the preview is drawn with, for the panel's
+    legend, or None if there's no preview yet. Never creates or changes
+    anything, which isn't allowed in Panel.draw()."""
+    material = bpy.data.materials.get(DISTORTION_MATERIAL)
+    if material is None or not material.use_nodes or material.node_tree is None:
+        return None
+    return material.node_tree.nodes.get("Color Ramp")
 
 
-def get_or_create_distortion_material():
-    """Returns (material, ramp_node) - the ramp node is exposed so the UI
-    panel can draw the *actual* gradient driving the preview as a legend
-    (via layout.template_color_ramp), instead of a separately hand-drawn
-    approximation that could drift out of sync with it.
+def get_or_create_material():
+    """The material that shows DISTORTION_ATTR. The panel draws its actual
+    color ramp as the legend, so that can't drift out of sync with it.
 
-    NEVER call this from Panel.draw() - see get_distortion_material_if_exists
-    above for the read-only, draw()-safe way to fetch the ramp for the
-    legend. This one creates/mutates the material and must only run from
-    an operator's execute() (currently: _build_distortion_piece, itself
-    only reached via the refresh_preview operator).
-
-    Rebuilds the node graph from scratch (clearing any existing one
-    first) the *first* call after an addon (re)load, then just returns
-    the cached material/ramp on every call after that - confirmed live
-    (the hard way: this used to rebuild unconditionally on every call,
-    AND used to be called directly from panel draw() on every redraw,
-    which both churned needlessly and, worse, intermittently raised
-    inside draw() and silently truncated the rest of the panel, e.g.
-    "Flatten All" and everything below the Distortion Preview row
-    disappearing - see get_distortion_material_if_exists for why draw()
-    now never reaches this function at all instead of just calling it
-    less often). Rebuilding once per (re)load still self-heals a material
-    saved in a .blend from before the color scale/stretch-limit constants
-    above were last tuned (the same "stale node setup silently never
-    refreshed" failure mode fixed once already for the fur material - see
-    appearance._get_or_create_fur_material) without paying that cost on
-    every call; this material has no per-piece user data to lose by
-    rebuilding it, unlike a piece's own color material."""
+    The node graph is rebuilt on the first call after the add-on is loaded,
+    so a material saved in a .blend from before the scale above was last
+    tuned doesn't linger."""
     global _rebuilt_this_session
     mat = bpy.data.materials.get(DISTORTION_MATERIAL)
     if mat is not None and _rebuilt_this_session:
-        return mat, mat.node_tree.nodes.get("Color Ramp")
+        return mat
 
     if mat is None:
         mat = bpy.data.materials.new(DISTORTION_MATERIAL)
@@ -129,146 +102,70 @@ def get_or_create_distortion_material():
     links.new(map_range.outputs["Result"], ramp.inputs["Fac"])
     links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
     _rebuilt_this_session = True
-    return mat, ramp
+    return mat
 
 
-def _smooth_distortion_to_vertices(verts_3d, faces, distortion_per_face, iterations=3):
-    """Area-weighted average of each vertex's surrounding faces' distortion
-    ratios (so the preview colors per-VERTEX, smoothly interpolated across
-    each face, rather than flat per-face), then a few more neighbor-
-    averaging (Laplacian) passes over vertex adjacency on top of that.
+def _array(collection, attribute, size=1, dtype=np.int64):
+    values = np.empty(len(collection) * size, dtype)
+    collection.foreach_get(attribute, values)
+    return values.reshape(-1, size) if size > 1 else values
 
-    BFF's boundary parametrization treats the free edge of each piece
-    differently from its interior - confirmed live (a real project file):
-    faces right along a piece's own seam boundary showed a visibly
-    different reading than their interior neighbors, drawing a stark,
-    physically misleading ring tracing every seam regardless of that
-    piece's actual overall distortion. That's a computational edge-effect
-    of the per-piece flattening, not a real feature of the garment. A
-    single face-to-vertex averaging pass alone wasn't enough to blend it
-    away (confirmed live) - the anomalous ring is only one or two faces
-    wide, so a vertex sitting right on the boundary is still dominated by
-    its own immediate (anomalous) faces. The extra vertex-adjacency passes
-    diffuse it further into each piece's interior instead of leaving a
-    visible ring, at the cost of also softening genuine local detail by a
-    similar amount - a reasonable trade for a "quick visual sanity check"
-    preview, not a precision stress map."""
-    n = len(verts_3d)
-    accum = [0.0] * n
-    weight = [0.0] * n
-    neighbors = [set() for _ in range(n)]
-    for f_idx, face in enumerate(faces):
-        area = flatten_ops._face_area_3d(verts_3d, face)
-        m = len(face)
-        for i in range(m):
-            a, b = face[i], face[(i + 1) % m]
-            neighbors[a].add(b)
-            neighbors[b].add(a)
-        if area <= 1e-12:
-            continue
-        value = distortion_per_face[f_idx]
-        for v in face:
-            accum[v] += value * area
-            weight[v] += area
-    values = [accum[i] / weight[i] if weight[i] > 1e-12 else 1.0 for i in range(n)]
 
+def _face_areas(positions, corners, starts):
+    """Area of each polygon, from the cross products of successive corners."""
+    points = positions[corners]
+    following = np.arange(len(corners)) + 1
+    following[np.append(starts[1:], len(corners)) - 1] = starts  # the last corner is followed by the first
+    origin = np.repeat(points[starts], np.diff(np.append(starts, len(corners))), axis=0)
+    cross = np.cross(points - origin, points[following] - origin)
+    return np.linalg.norm(np.add.reduceat(cross, starts, axis=0), axis=1) / 2.0
+
+
+def _smoothed_to_vertices(ratios, areas, corners, starts, edges, vertex_count, iterations=3):
+    """Area-weighted average of the faces around each vertex, followed by a
+    few rounds of averaging with neighboring vertices.
+
+    BFF treats a piece's free edge differently from its interior: faces
+    right along the boundary show a visibly different reading (confirmed on
+    a real project file), drawing a stark, misleading ring along every seam.
+    That's an artifact one or two faces wide, which the extra rounds blend
+    away - at the cost of some local detail, which this check can spare."""
+    face_of_corner = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, len(corners))))
+    weights = np.bincount(corners, areas[face_of_corner], vertex_count)
+    values = np.bincount(corners, (areas * ratios)[face_of_corner], vertex_count)
+    values = np.where(weights > 1e-12, values / np.maximum(weights, 1e-12), 1.0)
+
+    a, b = edges[:, 0], edges[:, 1]
+    count = 1 + np.bincount(np.concatenate((a, b)), minlength=vertex_count)
     for _ in range(iterations):
-        new_values = list(values)
-        for v in range(n):
-            if neighbors[v]:
-                new_values[v] = (values[v] + sum(values[nb] for nb in neighbors[v])) / (1 + len(neighbors[v]))
-        values = new_values
-
+        total = np.bincount(a, values[b], vertex_count) + np.bincount(b, values[a], vertex_count)
+        values = (values + total) / count
     return values
 
 
-def _build_distortion_piece(context, mesh_obj, piece, verts_3d, faces, distortion_per_vertex):
-    coll = links.get_or_create_collection(context, DISTORTION_COLLECTION_PREFIX, mesh_obj)
-    obj_name = f"{mesh_obj.name}.{piece.name}.distortion"
+def write_attribute(mesh_obj, piece, piece_obj):
+    """Stores piece's distortion on its 3D object, per vertex. Returns False
+    if it hasn't been flattened in the shape that piece_obj shows."""
+    flat_obj = links.flat_object(mesh_obj, piece)
+    if flat_obj is None or piece.baked_island_hash != piece_obj.get(links.ISLAND_HASH_PROP):
+        return False
+    curved, flat = piece_obj.data, flat_obj.data
+    starts = _array(curved.polygons, "loop_start")
+    flat_starts = _array(flat.polygons, "loop_start")
+    if not np.array_equal(starts, flat_starts):
+        return False  # the flat piece was edited by hand
 
-    existing = links.preview_object(DISTORTION_COLLECTION_PREFIX, mesh_obj, piece)
-    if existing is not None:
-        existing.name = obj_name
-        mesh = existing.data
-        mesh.clear_geometry()
-        obj = existing
-    else:
-        mesh = bpy.data.meshes.new(obj_name)
-        obj = bpy.data.objects.new(obj_name, mesh)
-        coll.objects.link(obj)
-
-    mesh.from_pydata(verts_3d, [], faces)
-    mesh.update()
-
-    attr = mesh.attributes.new(name=DISTORTION_ATTR, type="FLOAT", domain="POINT")
-    for i, value in enumerate(distortion_per_vertex):
-        attr.data[i].value = value
-
-    mat, _ramp = get_or_create_distortion_material()
-    if not mesh.materials:
-        mesh.materials.append(mat)
-    else:
-        mesh.materials[0] = mat
-
-    obj.matrix_world = mesh_obj.matrix_world.copy()
-    links.tag(obj, mesh_obj, piece)
-    return obj
-
-
-def _compute_distortion_pieces(context, mesh_obj):
-    """Returns a list of errors (strings). Builds/updates one distortion
-    preview object per piece. Raises bff.BFFError if the BFF binary is
-    missing."""
-    binary_path = bff.find_binary(flatten_ops._addon_dir())
-    seam_curves = flatten_ops._find_seam_curves_for(mesh_obj)
-    bm, face_island, seam_edges, island_count = flatten_ops.compute_islands(
-        context, mesh_obj, seam_curves
+    corners = _array(curved.loops, "vertex_index")
+    positions = _array(curved.vertices, "co", 3, np.float64) @ np.array(cutting.scale_matrix(mesh_obj)).T
+    areas = _face_areas(positions, corners, starts)
+    flat_areas = _face_areas(
+        _array(flat.vertices, "co", 3, np.float64), _array(flat.loops, "vertex_index"), flat_starts
+    )
+    ratios = np.where(areas > 1e-12, flat_areas / np.maximum(areas, 1e-12), 1.0)
+    values = _smoothed_to_vertices(
+        ratios, areas, corners, starts, _array(curved.edges, "vertices", 2), len(curved.vertices)
     )
 
-    # Feed the appearance-side cache: same reasoning as flatten.py's
-    # _flatten_pieces - this preview already paid for a fresh cut, so let
-    # a following color sync reuse it instead of re-cutting.
-    island_cache.store_from_islands(mesh_obj, seam_curves, bm, face_island)
-
-    scale = flatten_ops._scale_matrix(mesh_obj)
-    errors = []
-
-    for piece in mesh_obj.seams_to_fur_pieces:
-        island_face_indices = [i for i, isl in face_island.items() if isl == piece.piece_id]
-        verts_list, faces_local = islands.split_island_for_flatten(bm, island_face_indices, seam_edges)
-        real_verts, real_faces = flatten_ops._real_size_geometry(verts_list, faces_local, scale)
-
-        try:
-            islands.validate_disk_topology(faces_local)
-            out_verts, out_faces = bff.flatten_island(binary_path, real_verts, real_faces)
-        except (bff.BFFError, islands.TopologyError) as exc:
-            errors.append(f"Piece '{piece.name}': {exc}")
-            continue
-
-        distortion_per_face = []
-        for f_idx, face in enumerate(faces_local):
-            area_3d = flatten_ops._face_area_3d(real_verts, face)
-            area_2d = flatten_ops._polygon_area_2d([out_verts[i] for i in out_faces[f_idx]])
-            distortion_per_face.append(area_2d / area_3d if area_3d > 1e-12 else 1.0)
-
-        distortion_per_vertex = _smooth_distortion_to_vertices(verts_list, faces_local, distortion_per_face)
-        _build_distortion_piece(context, mesh_obj, piece, verts_list, faces_local, distortion_per_vertex)
-
-    bm.free()
-    preview.stamp_signature(mesh_obj, DISTORTION_COLLECTION_PREFIX)
-    return errors
-
-
-# Show/hide/refresh for this preview is handled entirely by
-# preview.py's shared SEAMS_TO_FUR_OT_refresh_preview/_toggle_preview/
-# _clear_preview trio (kind='DISTORTION'), which calls
-# _compute_distortion_pieces above via preview._rebuild_distortion - no
-# operators of its own to register here.
-
-
-def register():
-    pass
-
-
-def unregister():
-    pass
+    attribute = curved.attributes.get(DISTORTION_ATTR) or curved.attributes.new(DISTORTION_ATTR, "FLOAT", "POINT")
+    attribute.data.foreach_set("value", values.astype(np.float32))
+    return True

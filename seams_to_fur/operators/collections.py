@@ -1,5 +1,5 @@
 """One shared top-level collection every generated collection (seam curves,
-seam curve tubes, grain-direction arrows, cut/sliced/distortion previews,
+seam curve tubes, grain-direction arrows, 3D previews,
 flattened pattern pieces) lives under, instead of each being linked
 directly to the scene's own root collection - keeps the Outliner from
 filling up with a dozen loose top-level collections per source mesh.

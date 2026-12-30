@@ -1,9 +1,6 @@
 """Per-piece pattern data model.
 
-Phase 1 only reads/writes `piece_id`, `uuid`, `name`, `offset_mm`, and
-`flatten_dirty`. The remaining fields are reserved now so Phase 2 (cloth-sim
-pre-alignment, fabric/fur grain direction, per-piece coloring, per-edge seam
-allowance, DXF/STL export layers) can consume them without a data migration.
+`seam_allowance` (per edge) is reserved and unused; everything else is live.
 """
 
 import contextlib
@@ -82,7 +79,7 @@ class SeamsToFurPieceSettings(PropertyGroup):
 
     piece_id: IntProperty(
         name="Piece ID",
-        description="Matches the seams_to_fur_piece_id face attribute value on the source mesh",
+        description="Index of this piece's island in the last cut - not stable, use uuid",
     )
     uuid: StringProperty(
         name="UUID",
@@ -108,15 +105,10 @@ class SeamsToFurPieceSettings(PropertyGroup):
         unit="NONE",
         update=_update_offset,
     )
-    flatten_dirty: BoolProperty(
-        name="Needs Re-bake",
-        default=True,
-    )
-    # Fingerprints of this piece's cut island geometry (see
-    # geometry.islands._island_hash): island_hash is the latest one
-    # computed, baked_island_hash the one its flattened object was last
-    # baked from. A differing pair is what marks the piece dirty when
-    # islands are recomputed - not merely the recompute itself.
+    # Fingerprints of this piece's shape (see geometry.islands.island_hash):
+    # as of the last time the piece list was synced, and the one its
+    # flattened object was made from - empty if that failed. The piece is
+    # outdated if they differ (operators.pieces.is_outdated).
     island_hash: StringProperty(options={"HIDDEN"})
     baked_island_hash: StringProperty(options={"HIDDEN"})
     # The generated objects themselves. Read them through links.flat_object/
@@ -135,6 +127,21 @@ class SeamsToFurPieceSettings(PropertyGroup):
         name="Cut Line Object",
         description="Name of the generated offset-boundary Curve object, if offset_mm != 0 (read-only)",
         get_transform=lambda self, value, _is_set: self.cut_line.name if self.cut_line else value,
+    )
+
+    def _get_flatten_dirty(self):
+        from .operators import pieces
+
+        return pieces.is_outdated(self.id_data, self)
+
+    # For scripts. Worked out, not stored.
+    flatten_dirty: BoolProperty(
+        name="Needs Flattening",
+        description=(
+            "Whether this piece changed since it was flattened, as of the last time the mesh was cut "
+            "for flattening (read-only). Doesn't notice later changes to the mesh or its seams"
+        ),
+        get=_get_flatten_dirty,
     )
     error_message: StringProperty(
         name="Error",
@@ -161,13 +168,13 @@ class SeamsToFurPieceSettings(PropertyGroup):
         # every color-drag tick.
         if _updates_suspended:
             return
-        from .operators import appearance, links
+        from .operators import fur, links
 
         flat_obj = links.flat_object(self.id_data, self)
         if flat_obj is not None:
             flat_obj.color = self.color
 
-        appearance.refresh_piece_fur_color(self.id_data, self)
+        fur.refresh_piece_fur_color(self.id_data, self)
 
     color: FloatVectorProperty(
         name="Color",
@@ -181,9 +188,9 @@ class SeamsToFurPieceSettings(PropertyGroup):
     def _update_grain_direction(self, context):
         if _updates_suspended or not self.has_grain_direction:
             return
-        from .operators import appearance
+        from .operators import grain
 
-        appearance.refresh_grain_after_edit(context, self.id_data, self)
+        grain.refresh_grain_after_edit(context, self.id_data, self)
 
     grain_direction: FloatVectorProperty(
         name="Grain Direction",
@@ -210,14 +217,14 @@ class SeamsToFurPieceSettings(PropertyGroup):
     def _update_fur_length(self, context):
         # Cheap live feedback: rescales an already-shown fur preview's
         # length in place (no UV/alignment rebuild - see
-        # appearance.refresh_piece_fur_length for why that's both safe and
+        # fur.refresh_piece_fur_length for why that's both safe and
         # necessary here), so this stays responsive on every tick of a
         # live fur_length slider drag.
         if _updates_suspended:
             return
-        from .operators import appearance
+        from .operators import fur
 
-        appearance.refresh_piece_fur_length(self.id_data, self)
+        fur.refresh_piece_fur_length(self.id_data, self)
 
     fur_length: FloatProperty(
         name="Fur Length",
@@ -240,13 +247,10 @@ _classes = (
 
 
 def _update_auto_color(self, context):
-    # Deferred import - operators/appearance.py imports this module (via
-    # bpy registration order), so importing it back at module load time
-    # here would be circular; safe once this callback actually fires.
     if self.seams_to_fur_auto_color:
-        from .operators import appearance
+        from .operators import color
 
-        appearance.sync_piece_colors(context, self)
+        color.sync_piece_colors(self)
 
 
 def register():
@@ -255,10 +259,14 @@ def register():
 
     bpy.types.Object.seams_to_fur_pieces = CollectionProperty(type=SeamsToFurPieceSettings)
     bpy.types.Object.seams_to_fur_active_piece_index = IntProperty(default=0)
-    # island_cache.compute_signature as of the last cut that updated the
-    # pieces' flatten_dirty flags. If it no longer matches, those flags
-    # can't be trusted - see export_common.export_blocker.
+    # cutting.compute_signature of the cut the piece list was last synced
+    # to. If it no longer matches, any piece may be outdated.
     bpy.types.Object.seams_to_fur_cut_signature = StringProperty(options={"HIDDEN"})
+    bpy.types.Object.seams_to_fur_preview_mode = EnumProperty(
+        name="Preview Mode",
+        items=[("COLOR", "Color", ""), ("DISTORTION", "Distortion", ""), ("FUR", "Fur", "")],
+        options={"HIDDEN"},
+    )
     bpy.types.Object.seams_to_fur_thickness_mm = FloatProperty(
         name="Material Thickness (mm)",
         description=(
@@ -317,6 +325,7 @@ def unregister():
     del bpy.types.Object.seams_to_fur_auto_color
     del bpy.types.Object.seams_to_fur_grain_mirror_edit
     del bpy.types.Object.seams_to_fur_thickness_mm
+    del bpy.types.Object.seams_to_fur_preview_mode
     del bpy.types.Object.seams_to_fur_cut_signature
     del bpy.types.Object.seams_to_fur_active_piece_index
     del bpy.types.Object.seams_to_fur_pieces

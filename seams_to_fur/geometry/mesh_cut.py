@@ -9,7 +9,7 @@ across that edge).
 
 Deliberately reuses the *same* resampled + surface-projected point
 sequence that geometry.curve_display builds the visible tube from (see
-geometry.islands.resolve_curve_seam_edges), so the preview tube and the
+geometry.seam_network), so the preview tube and the
 actual cut are the same geometry by construction - they can't visually
 disagree.
 
@@ -40,9 +40,11 @@ notion of distance/height to get wrong.
 """
 
 import math
+from collections import Counter
 
 import bmesh
 from mathutils import Vector
+from mathutils.geometry import intersect_point_line
 
 
 class MeshCutError(Exception):
@@ -64,6 +66,24 @@ MERGE_DIST = 1e-4
 # insertion/merge decisions elsewhere - is safe from over-merging distinct
 # nearby vertices while still catching the weld-line case.
 HINT_MATCH_TOL = 5e-4
+
+# Edge layer that marks the cut. A layer, not a list of edges kept on the
+# side: a later path crossing an earlier one splits its edges, and only the
+# layer value is inherited by both halves. An untagged half would be a gap
+# the two pieces stay connected through.
+SEAM_LAYER = "seams_to_fur_seam"
+
+
+def ensure_seam_layer(bm):
+    """Must be called before collecting any BMEdge references - adding a
+    layer invalidates them."""
+    return bm.edges.layers.int.get(SEAM_LAYER) or bm.edges.layers.int.new(SEAM_LAYER)
+
+
+def seam_edge_indices(bm):
+    layer = ensure_seam_layer(bm)
+    bm.edges.index_update()
+    return {e.index for e in bm.edges if e[layer]}
 
 
 def check_oversized_faces(bm, segment_length, factor=4.0):
@@ -314,12 +334,8 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
     """Cuts bm's faces exactly along points (Vectors in bm's local space,
     already resampled and surface-projected - see geometry.curve_display),
     by walking face-to-face and inserting real vertices/edges exactly
-    where the path crosses existing mesh topology. Mutates bm in place.
-    Returns the set of new bmesh edges (BMEdge objects, not indices - a
-    caller accumulating results across multiple calls against the same bm
-    should keep these objects and only read .index, after
-    bm.edges.ensure_lookup_table(), once every call is done, since indices
-    go stale the moment anything else touches bm) forming the cut.
+    where the path crosses existing mesh topology. Mutates bm in place, and
+    marks every edge of the cut in SEAM_LAYER.
 
     Only points[0] and points[-1] are guaranteed to become real inserted
     vertices - everything in between is a direction/curvature *hint*, not
@@ -346,13 +362,14 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
     if vertex_cache is None:
         vertex_cache = {}
     if len(points) < 2:
-        return set()
+        return
+    seam_layer = ensure_seam_layer(bm)
 
     def reuse(p):
         v = vertex_cache.get(_vertex_key(p))
         return v if (v is not None and v.is_valid) else None
 
-    def find_existing_vertex(face, p, tol=merge_dist):
+    def find_existing_vertex(face, p, tol=merge_dist, open_edge_only=False):
         """Like get_or_insert, but never creates new geometry - returns a
         real vertex already sitting within tol of p, or None if there
         isn't one. Used both as get_or_insert's own first fallback (at the
@@ -389,6 +406,8 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
         best, best_dist = None, None
         for f in nearby_faces:
             for fv in f.verts:
+                if open_edge_only and not fv.is_boundary:
+                    continue
                 dist = (fv.co - p).length
                 if dist <= tol and (best_dist is None or dist < best_dist):
                     best, best_dist = fv, dist
@@ -396,7 +415,15 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
             vertex_cache[_vertex_key(p)] = best
         return best
 
+    def is_near(edge, p):
+        a, b = (v.co for v in edge.verts)
+        closest, t = intersect_point_line(p, a, b) if (b - a).length_squared > 1e-12 else (a, 0.0)
+        return ((a if t < 0.0 else b if t > 1.0 else closest) - p).length <= merge_dist
+
     def get_or_insert(face, p):
+        # A cut that reaches the mesh's open edge must end *on* it. Reusing
+        # a vertex just inside would leave the pieces joined there.
+        on_open_edge = any(e.is_boundary and is_near(e, p) for e in face.edges)
         # HINT_MATCH_TOL, not merge_dist: an insertion landing within
         # merge_dist of an existing vertex was already the intended
         # reuse case find_existing_vertex's default tol covers, but a real
@@ -414,10 +441,12 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
         # concern - stays local to `face`'s own immediate neighborhood
         # (nearby_faces, not a mesh-wide search), so it can't cause the
         # over-merging a blind mesh-wide weld at this tolerance would.
-        existing = find_existing_vertex(face, p, tol=HINT_MATCH_TOL)
+        existing = find_existing_vertex(face, p, tol=HINT_MATCH_TOL, open_edge_only=on_open_edge)
         if existing is not None:
             return existing
         for e in face.edges:
+            if on_open_edge and not e.is_boundary:
+                continue
             v1, v2 = e.verts
             d = v2.co - v1.co
             denom = d.length_squared
@@ -436,22 +465,39 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
         vertex_cache[_vertex_key(p)] = new_vert
         return new_vert
 
-    def ensure_edges(v1, v2):
+    def mark_seam(v1, v2):
         if v1 is v2:
-            return []
+            return
         existing = next((e for e in v1.link_edges if v2 in e.verts), None)
         if existing is not None:
-            return [existing]
-        result = bmesh.ops.connect_vert_pair(bm, verts=[v1, v2])
-        return list(result.get("edges", []))
+            existing[seam_layer] = 1
+            return
+        edges = bmesh.ops.connect_vert_pair(bm, verts=[v1, v2])["edges"]
+        for edge in edges:
+            edge[seam_layer] = 1
+
+        # If an edge that isn't v1's own happens to pass right through v1,
+        # the connection starts by splitting that edge there: at a new
+        # vertex in the same place as v1, leaving a gap in the seam. Same
+        # for v2.
+        uses = Counter(v for edge in edges for v in edge.verts)
+        ends = [v for v, count in uses.items() if count == 1]
+        gaps = {}
+        for vertex in (v1, v2):
+            if edges and vertex not in uses:
+                end = min(ends, key=lambda v: (v.co - vertex.co).length, default=None)
+                if end is not None and (end.co - vertex.co).length <= merge_dist and end not in (v1, v2):
+                    gaps[end] = vertex
+        if gaps:
+            bmesh.ops.weld_verts(bm, targetmap=gaps)
 
     # Checked ahead of the expensive full-mesh _face_containing_point scan
     # below - profiled (on a real ~27-piece garment mesh) to be the single
     # dominant cost of the entire cut/flatten pipeline, >85% of total wall
-    # time, almost all of it wasted: geometry.islands.resolve_curve_seam_edges
-    # calls cut_path_into_mesh once per (post-modifier-evaluation) skeleton
+    # time, almost all of it wasted: geometry.seam_network calls
+    # cut_path_into_mesh once per (post-modifier-evaluation) skeleton
     # edge, sharing one vertex_cache across all of them and guaranteeing
-    # (via its own skeleton_point_cache) that a skeleton point shared
+    # (via its node positions) that a skeleton point shared
     # between two edges - the overwhelmingly common case for any connected
     # curve network, not just branch points - round-trips to the *exact*
     # same coordinate both times. So points[0] is already a real, cached
@@ -466,10 +512,9 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
     else:
         start_face = _face_containing_point(bm, points[0])
     if start_face is None:
-        return set()
+        return
 
     current_vertex = get_or_insert(start_face, points[0])
-    seam_edges = set()
 
     n = len(points)
     candidate_faces = list(current_vertex.link_faces)
@@ -491,7 +536,7 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
                     # real, permanent vertex here.
                     contains_face = _resolve_insertion_face(bm, contains_face, target)
                     target_vertex = get_or_insert(contains_face, target)
-                    seam_edges.update(ensure_edges(current_vertex, target_vertex))
+                    mark_seam(current_vertex, target_vertex)
                     current_vertex = target_vertex
                     candidate_faces = list(current_vertex.link_faces)
                     skip_edge = None
@@ -513,7 +558,7 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
                     # connected right through the "cut").
                     existing_vertex = find_existing_vertex(contains_face, target, tol=HINT_MATCH_TOL)
                     if existing_vertex is not None and existing_vertex is not current_vertex:
-                        seam_edges.update(ensure_edges(current_vertex, existing_vertex))
+                        mark_seam(current_vertex, existing_vertex)
                         current_vertex = existing_vertex
                         candidate_faces = list(current_vertex.link_faces)
                         skip_edge = None
@@ -562,7 +607,7 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
                     if fallback_face is None:
                         break  # genuinely can't progress (e.g. an open mesh boundary) - drop this leg
                     target_vertex = get_or_insert(fallback_face, target)
-                    seam_edges.update(ensure_edges(current_vertex, target_vertex))
+                    mark_seam(current_vertex, target_vertex)
                     current_vertex = target_vertex
                     candidate_faces = list(current_vertex.link_faces)
                     skip_edge = None
@@ -587,7 +632,7 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
                     if home is not None:
                         fallback_face = home
                     target_vertex = get_or_insert(fallback_face, target)
-                    seam_edges.update(ensure_edges(current_vertex, target_vertex))
+                    mark_seam(current_vertex, target_vertex)
                     current_vertex = target_vertex
                     candidate_faces = list(current_vertex.link_faces)
                     skip_edge = None
@@ -595,9 +640,7 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
 
             face, edge_hit, point_hit = best
             exit_vertex = get_or_insert(face, point_hit)
-            seam_edges.update(ensure_edges(current_vertex, exit_vertex))
+            mark_seam(current_vertex, exit_vertex)
             current_vertex = exit_vertex
             skip_edge = edge_hit if edge_hit.is_valid else None
             candidate_faces = list(current_vertex.link_faces)
-
-    return seam_edges

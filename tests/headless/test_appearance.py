@@ -45,7 +45,7 @@ def _flat_plane_with_piece():
     return mesh_obj
 
 
-@test("sync_piece_colors: creates a material per piece and colors the cut mesh and flattened object")
+@test("sync_piece_colors: creates a material per piece and colors the 3D piece and flattened object")
 def test_sync_piece_colors():
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
@@ -55,15 +55,13 @@ def test_sync_piece_colors():
     result = bpy.ops.seams_to_fur.sync_piece_colors()
     assert result == {"FINISHED"}, f"expected FINISHED, got {result}"
 
-    cut_obj = bpy.data.objects[f"{mesh_obj.name}.cut"]
-    assert len(cut_obj.data.materials) == 1, "expected exactly one material slot for one piece"
-    mat = cut_obj.data.materials[0]
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    piece_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
+    assert len(piece_obj.data.materials) == 1, "expected exactly one material slot for one piece"
+    mat = piece_obj.data.materials[0]
     assert tuple(mat.diffuse_color) == (1.0, 0.0, 0.0, 1.0), (
         f"material diffuse_color not set from piece.color: {tuple(mat.diffuse_color)}"
     )
-
-    for poly in cut_obj.data.polygons:
-        assert poly.material_index == 0, "single-piece mesh should have all faces on slot 0"
 
     assert len(mesh_obj.data.materials) == 0, "base source mesh must never be colored"
 
@@ -74,7 +72,7 @@ def test_sync_piece_colors():
     )
 
 
-@test("sync_piece_colors: two pieces get two distinct materials assigned to the right faces")
+@test("sync_piece_colors: two pieces get two distinct materials on the right objects")
 def test_sync_piece_colors_two_pieces():
     _clean_scene()
     bpy.ops.mesh.primitive_cube_add(size=1.0)
@@ -100,24 +98,13 @@ def test_sync_piece_colors_two_pieces():
     assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
     assert len(mesh_obj.data.materials) == 0, "base source mesh must never be colored"
 
-    cut_obj = bpy.data.objects[f"{mesh_obj.name}.cut"]
-    assert len(cut_obj.data.materials) == 2, "expected one material slot per piece"
-
-    used_slots = {poly.material_index for poly in cut_obj.data.polygons}
-    assert used_slots == {0, 1}, f"expected both material slots in use, got {used_slots}"
-
-    # The small inset top piece should be its own slot, clearly smaller than
-    # the remainder-of-the-cube slot (exact counts aren't asserted: the cut
-    # mesh's topology near the seam - extra vertices/faces from resolving
-    # the seam curve onto the surface - legitimately differs from the base
-    # mesh's raw 6 quads).
-    slot_face_counts = {}
-    for poly in cut_obj.data.polygons:
-        slot_face_counts[poly.material_index] = slot_face_counts.get(poly.material_index, 0) + 1
-    counts = sorted(slot_face_counts.values())
-    assert len(counts) == 2 and counts[0] < counts[1], (
-        f"expected an asymmetric split (small top piece vs. rest), got {slot_face_counts}"
-    )
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    face_counts = []
+    for piece in mesh_obj.seams_to_fur_pieces:
+        piece_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
+        assert tuple(piece_obj.data.materials[0].diffuse_color) == tuple(piece.color)
+        face_counts.append(len(piece_obj.data.polygons))
+    assert face_counts[0] != face_counts[1], f"expected a small top piece and the rest, got {face_counts}"
 
 
 @test("set_grain_direction writes a normalized vector to the active piece and creates an arrow")
@@ -129,14 +116,14 @@ def test_grain_direction_write_and_arrow():
 
     # Bypass the modal (no real mouse events in --background) and exercise
     # the underlying helper the operator calls directly.
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
 
     from mathutils import Vector
 
     piece.grain_direction = (3.0, 4.0, 0.0)  # length 5, not yet normalized
     piece.grain_anchor = (0.1, 0.1, 0.0)
     piece.has_grain_direction = True
-    arrow_obj = appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    arrow_obj = grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
     assert arrow_obj is not None, "expected an arrow object to be created"
     assert arrow_obj.type == "MESH"
     # shaft rings + head-base ring + apex + base center - real arrowhead
@@ -155,13 +142,13 @@ def test_grain_direction_write_and_arrow():
 
     # Re-running updates the same object rather than creating a duplicate.
     name_before = arrow_obj.name
-    arrow_obj_2 = appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    arrow_obj_2 = grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
     assert arrow_obj_2.name == name_before, "expected the same arrow object to be reused, not duplicated"
     assert bpy.data.objects.get(name_before) is not None
 
     # has_grain_direction False removes the arrow entirely.
     piece.has_grain_direction = False
-    assert appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece) is None
+    assert grain.refresh_grain_arrow(bpy.context, mesh_obj, piece) is None
     assert bpy.data.objects.get(name_before) is None, "arrow should be removed once has_grain_direction is False"
 
 
@@ -179,7 +166,7 @@ def test_grain_direction_click_pick_and_mirror():
     mesh_obj = _mirrored_plane_two_pieces()
     mesh_obj.seams_to_fur_grain_mirror_edit = True
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
     from mathutils import Vector
 
     # bpy Operator subclasses can't be instantiated directly (they only
@@ -188,19 +175,19 @@ def test_grain_direction_click_pick_and_mirror():
     class _FakeOp:
         pass
 
-    OpCls = appearance.SEAMS_TO_FUR_OT_set_grain_direction
+    OpCls = grain.SEAMS_TO_FUR_OT_set_grain_direction
     op = _FakeOp()
     op.mesh_obj = mesh_obj
-    OpCls._ensure_sliced_preview(op, bpy.context)
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
     OpCls._build_bvhs(op, bpy.context)
-    assert len(op.piece_bvhs) == 2, "expected a sliced-preview BVH for each of the two pieces"
+    assert len(op.piece_bvhs) == 2, "expected a 3D preview BVH for each of the two pieces"
 
     (
         op.mirror_point,
         op.mirror_normal,
         op.has_real_mirror,
         _thresh,
-    ) = appearance.curve_display.mirror_plane_for(mesh_obj)
+    ) = grain.curve_display.mirror_plane_for(mesh_obj)
     assert op.has_real_mirror
     op.mirror_edit = True
 
@@ -240,25 +227,25 @@ def test_grain_direction_tangent_and_flat_mapping():
 
     import types
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
     from mathutils import Vector
 
     class _FakeOp:
         pass
 
-    OpCls = appearance.SEAMS_TO_FUR_OT_set_grain_direction
+    OpCls = grain.SEAMS_TO_FUR_OT_set_grain_direction
     op = _FakeOp()
     op.mesh_obj = mesh_obj
-    OpCls._ensure_sliced_preview(op, bpy.context)
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
     OpCls._build_bvhs(op, bpy.context)
-    (op.mirror_point, op.mirror_normal, op.has_real_mirror, _thresh) = appearance.curve_display.mirror_plane_for(
+    (op.mirror_point, op.mirror_normal, op.has_real_mirror, _thresh) = grain.curve_display.mirror_plane_for(
         mesh_obj
     )
     op.mirror_edit = False
-    # _apply calls self._place_flat_preview/_get_flat_proxy (and, with a
+    # _apply calls self._place_flat_preview (and, with a
     # mirror piece, self._mirror_local_direction) - bind these onto the
     # plain stand-in so that unbound-method call resolves.
-    for name in ("_place_flat_preview", "_get_flat_proxy", "_mirror_local_direction"):
+    for name in ("_place_flat_preview", "_mirror_local_direction"):
         setattr(op, name, types.MethodType(getattr(OpCls, name), op))
 
     click_point = Vector((0.2, 0.3, 0.0))  # a point on the plane's own surface
@@ -271,7 +258,7 @@ def test_grain_direction_tangent_and_flat_mapping():
     # up perfectly flat (tangent) once projected - the plane's normal is
     # +/-Z, so any projected direction should end up with zero Z.
     raw_dir = Vector((1.0, 1.0, 5.0)).normalized()
-    tangent_dir = appearance._project_tangent(raw_dir, op.start_normal)
+    tangent_dir = grain._project_tangent(raw_dir, op.start_normal)
     assert tangent_dir is not None
     assert abs(tangent_dir.z) < 1e-5, "expected the tangent-projected direction to have no out-of-plane component"
 
@@ -281,14 +268,14 @@ def test_grain_direction_tangent_and_flat_mapping():
     assert (Vector(piece_hit.grain_anchor) - co).length < 1e-6, "arrow should anchor at the clicked point, not a median"
     assert (Vector(piece_hit.grain_direction) - tangent_dir).length < 1e-5
 
-    arrow_3d = bpy.data.objects.get(appearance._arrow_object_name(mesh_obj, piece_hit))
+    arrow_3d = bpy.data.objects.get(grain._arrow_object_name(mesh_obj, piece_hit))
     assert arrow_3d is not None, "expected the 3D arrow to be built"
     closest_dist = min((Vector(v.co) - co).length for v in arrow_3d.data.vertices)
     assert closest_dist < 1e-6, "expected a vertex (the base center) to sit exactly at the anchor point"
 
     flat_obj = bpy.data.objects.get(piece_hit.flattened_object)
     assert flat_obj is not None
-    flat_arrow = bpy.data.objects.get(appearance._flat_arrow_object_name(flat_obj))
+    flat_arrow = bpy.data.objects.get(grain._flat_arrow_object_name(flat_obj))
     assert flat_arrow is not None, "expected an arrow on the flattened piece too"
 
 
@@ -299,15 +286,15 @@ def test_reset_grain_direction():
     piece = mesh_obj.seams_to_fur_pieces[0]
     mesh_obj.seams_to_fur_active_piece_index = 0
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
 
     def _set_and_refresh():
         piece.grain_direction = (0.0, 1.0, 0.0)
         piece.grain_anchor = (0.1, 0.1, 0.0)
         piece.has_grain_direction = True
-        appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+        grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
 
-    arrow_name = appearance._arrow_object_name(mesh_obj, piece)
+    arrow_name = grain._arrow_object_name(mesh_obj, piece)
 
     _set_and_refresh()
     assert bpy.data.objects.get(arrow_name) is not None
@@ -329,9 +316,9 @@ def test_toggle_grain_arrows():
     piece = mesh_obj.seams_to_fur_pieces[0]
     mesh_obj.seams_to_fur_active_piece_index = 0
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
 
-    assert not appearance.grain_arrows_exist()
+    assert not grain.grain_arrows_exist()
     assert bpy.ops.seams_to_fur.toggle_grain_arrows() == {"CANCELLED"}, (
         "no arrows built yet, so toggling should be a safe no-op, not an error"
     )
@@ -339,17 +326,17 @@ def test_toggle_grain_arrows():
     piece.grain_direction = (0.0, 1.0, 0.0)
     piece.grain_anchor = (0.1, 0.1, 0.0)
     piece.has_grain_direction = True
-    appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
 
-    assert appearance.grain_arrows_exist()
-    assert appearance.grain_arrows_visible(), "arrow collection should start out visible"
-
-    assert bpy.ops.seams_to_fur.toggle_grain_arrows() == {"FINISHED"}
-    assert not appearance.grain_arrows_visible()
-    assert appearance.grain_arrows_exist(), "toggling off must not delete the arrows"
+    assert grain.grain_arrows_exist()
+    assert grain.grain_arrows_visible(), "arrow collection should start out visible"
 
     assert bpy.ops.seams_to_fur.toggle_grain_arrows() == {"FINISHED"}
-    assert appearance.grain_arrows_visible()
+    assert not grain.grain_arrows_visible()
+    assert grain.grain_arrows_exist(), "toggling off must not delete the arrows"
+
+    assert bpy.ops.seams_to_fur.toggle_grain_arrows() == {"FINISHED"}
+    assert grain.grain_arrows_visible()
 
 
 @test("target.resolve_mesh_obj: clicking a preview/flattened object resolves back to the source mesh")
@@ -359,13 +346,13 @@ def test_resolve_mesh_obj_from_generated_objects():
 
     from bl_ext.user_default.seams_to_fur.operators import preview, target
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
-    sliced_objs = list(bpy.data.collections[f"{preview.SLICED_COLLECTION_PREFIX}{mesh_obj.name}"].objects)
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    sliced_objs = list(bpy.data.collections[f"{preview.PREVIEW_COLLECTION_PREFIX}{mesh_obj.name}"].objects)
     assert sliced_objs
 
     bpy.context.view_layer.objects.active = sliced_objs[0]
     assert target.resolve_mesh_obj(bpy.context) is mesh_obj, (
-        "clicking a sliced-preview object should resolve back to the source mesh"
+        "clicking a 3D preview object should resolve back to the source mesh"
     )
 
     piece = mesh_obj.seams_to_fur_pieces[0]
@@ -377,7 +364,7 @@ def test_resolve_mesh_obj_from_generated_objects():
     )
 
     # An operator that used to require context.active_object == mesh_obj
-    # directly now works with a sliced-preview object active instead.
+    # directly now works with a 3D preview object active instead.
     bpy.context.view_layer.objects.active = sliced_objs[0]
     assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
 
@@ -390,8 +377,8 @@ def test_resolve_piece_index():
 
     from bl_ext.user_default.seams_to_fur.operators import preview, target
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
-    sliced_coll = bpy.data.collections[f"{preview.SLICED_COLLECTION_PREFIX}{mesh_obj.name}"]
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    sliced_coll = bpy.data.collections[f"{preview.PREVIEW_COLLECTION_PREFIX}{mesh_obj.name}"]
 
     for expected_index, piece in enumerate(mesh_obj.seams_to_fur_pieces):
         sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -418,7 +405,7 @@ def test_resolve_piece_index():
 def test_panel_syncs_active_piece_from_selection():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
 
     from bl_ext.user_default.seams_to_fur.ui import panels
 
@@ -443,22 +430,18 @@ def test_panel_syncs_active_piece_from_selection():
     )
 
 
-@test("refresh_fur_preview adds one hair system per piece, on each piece's own Sliced Preview object, and is idempotent")
+@test("fur preview adds one hair system per piece, on each piece's own 3D object, and is idempotent")
 def test_fur_preview_idempotent():
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
 
-    result = bpy.ops.seams_to_fur.refresh_fur_preview()
+    result = bpy.ops.seams_to_fur.show_preview(mode="FUR")
     assert result == {"FINISHED"}, f"expected FINISHED, got {result}"
 
-    # refresh_fur_preview's own _ensure_sliced_preview -> compute_islands call
-    # re-syncs (clears + rebuilds) seams_to_fur_pieces, invalidating any reference
-    # captured before the call - re-fetch afterward (same caveat flatten.py
-    # itself documents for _flatten_pieces).
     piece = mesh_obj.seams_to_fur_pieces[0]
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
 
-    assert len(mesh_obj.particle_systems) == 0, "fur must live on the piece's Sliced Preview object, not the source mesh"
+    assert len(mesh_obj.particle_systems) == 0, "fur must live on the piece's 3D object, not the source mesh"
     particle_mods = [m for m in sliced_obj.modifiers if m.type == "PARTICLE_SYSTEM"]
     assert len(particle_mods) == 1, f"expected exactly 1 particle modifier, got {len(particle_mods)}"
     assert len(sliced_obj.particle_systems) == 1
@@ -470,14 +453,14 @@ def test_fur_preview_idempotent():
     # Re-run after changing the piece's fur_length: must update in place,
     # not stack a second system/modifier.
     piece.fur_length = 0.05
-    result2 = bpy.ops.seams_to_fur.refresh_fur_preview()
+    result2 = bpy.ops.seams_to_fur.show_preview(mode="FUR")
     assert result2 == {"FINISHED"}, f"expected FINISHED, got {result2}"
     particle_mods_after = [m for m in sliced_obj.modifiers if m.type == "PARTICLE_SYSTEM"]
     assert len(particle_mods_after) == 1, (
-        f"re-running refresh_fur_preview stacked a duplicate modifier: {len(particle_mods_after)}"
+        f"re-running it stacked a duplicate modifier: {len(particle_mods_after)}"
     )
     assert len(sliced_obj.particle_systems) == 1, (
-        f"re-running refresh_fur_preview stacked a duplicate particle system: {len(sliced_obj.particle_systems)}"
+        f"re-running it stacked a duplicate particle system: {len(sliced_obj.particle_systems)}"
     )
     assert abs(sliced_obj.particle_systems[0].settings.hair_length - 0.05) < 1e-6, (
         "re-running after changing piece.fur_length should update the existing system"
@@ -488,15 +471,15 @@ def test_fur_preview_idempotent():
     )
 
 
-@test("refresh_fur_preview: fur material tracks the piece's own color")
+@test("fur preview: fur material tracks the piece's own color")
 def test_fur_preview_respects_piece_color():
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
     piece = mesh_obj.seams_to_fur_pieces[0]
     piece.color = (0.1, 0.9, 0.2, 1.0)
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    piece = mesh_obj.seams_to_fur_pieces[0]  # re-fetch - compute_islands re-syncs seams_to_fur_pieces
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    piece = mesh_obj.seams_to_fur_pieces[0]
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
 
     psys = sliced_obj.particle_systems[0]
@@ -510,33 +493,33 @@ def test_fur_preview_respects_piece_color():
     ), "fur material color should match the piece's own color"
 
 
-@test("refresh_fur_preview: recolors even a pre-existing fur material with an incompatible (non-Hair-BSDF) node setup")
+@test("fur preview: recolors even a pre-existing fur material with an incompatible (non-Hair-BSDF) node setup")
 def test_fur_preview_recolors_stale_non_hair_material():
     # Materials are looked up and reused purely by name (see
-    # appearance._get_or_create_fur_material) - confirmed live on a real
+    # fur._get_or_create_fur_material) - confirmed live on a real
     # project file that a material by that exact name can already exist
     # with a totally different node setup (a stray Principled BSDF node,
     # left over from before this function switched to a real Hair BSDF)
     # gets silently reused as-is. Silently skipping the color update
     # whenever the expected node isn't found left that piece's fur stuck at
     # the node's default grey forever, no matter how many times
-    # refresh_fur_preview was re-run - reproduce that exact setup here so a
+    # it was refreshed - reproduce that exact setup here so a
     # regression can't silently reappear.
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
     piece = mesh_obj.seams_to_fur_pieces[0]
     piece.color = (0.1, 0.9, 0.2, 1.0)
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import fur
 
-    stale_mat_name = f"{appearance.FUR_MATERIAL_NAME} {piece.uuid[:8]}"
+    stale_mat_name = f"{fur.FUR_MATERIAL_NAME} {piece.uuid[:8]}"
     stale_mat = bpy.data.materials.new(stale_mat_name)
     stale_mat.use_nodes = True
     stale_mat.node_tree.nodes.clear()
     stale_mat.node_tree.nodes.new("ShaderNodeBsdfPrincipled")
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    piece = mesh_obj.seams_to_fur_pieces[0]  # re-fetch - compute_islands re-syncs seams_to_fur_pieces
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    piece = mesh_obj.seams_to_fur_pieces[0]
     mat = bpy.data.materials.get(stale_mat_name)
     assert mat is stale_mat, "should still reuse the same material datablock by name, not create a second one"
     bsdf = mat.node_tree.nodes.get("Hair BSDF")
@@ -548,7 +531,7 @@ def test_fur_preview_recolors_stale_non_hair_material():
     ), "must actually recolor the rebuilt material to the piece's current color, not leave it at a node default"
 
 
-@test("refresh_fur_preview: grain direction drives tangent_factor/normal_factor, one system per piece's own sliced object")
+@test("fur preview: grain direction drives tangent_factor/normal_factor, one system per piece's own sliced object")
 def test_fur_preview_grain_direction_per_piece():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
@@ -557,8 +540,8 @@ def test_fur_preview_grain_direction_per_piece():
         piece.grain_anchor = (0.0, 0.0, 0.5)
         piece.has_grain_direction = True
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    assert len(mesh_obj.particle_systems) == 0, "fur must live on each piece's Sliced Preview object, not the source mesh"
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    assert len(mesh_obj.particle_systems) == 0, "fur must live on each piece's 3D object, not the source mesh"
 
     for piece in mesh_obj.seams_to_fur_pieces:
         sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -568,12 +551,12 @@ def test_fur_preview_grain_direction_per_piece():
         )
 
 
-@test("refresh_fur_preview: a Mirror-modifier-only piece gets its own fur too (no base-mesh geometry needed)")
+@test("fur preview: a Mirror-modifier-only piece gets its own fur too (no base-mesh geometry needed)")
 def test_fur_preview_mirrored_piece_gets_fur():
     _clean_scene()
     mesh_obj = _mirrored_plane_two_pieces()
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
     assert len(mesh_obj.seams_to_fur_pieces) == 2
     for piece in mesh_obj.seams_to_fur_pieces:
         sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -583,9 +566,9 @@ def test_fur_preview_mirrored_piece_gets_fur():
         )
 
 
-@test("refresh_fur_preview: comb direction is correctly aligned on BOTH halves of a mirrored piece")
+@test("fur preview: comb direction is correctly aligned on BOTH halves of a mirrored piece")
 def test_fur_preview_mirrored_piece_alignment():
-    # A mirrored piece's sliced-preview faces have reversed winding (kept
+    # A mirrored piece's 3D preview faces have reversed winding (kept
     # that way so normals stay outward-facing after the mirror transform)
     # - confirmed empirically that this flips the SIGN of how rotating a
     # piece's UV maps to a change in the actual rendered hair angle, so a
@@ -601,9 +584,9 @@ def test_fur_preview_mirrored_piece_alignment():
         piece.grain_anchor = tuple(piece.sample_point)
         piece.has_grain_direction = True
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.geometry.flat_map import FlatMap
     from mathutils import Vector
     import math
 
@@ -611,12 +594,10 @@ def test_fur_preview_mirrored_piece_alignment():
         sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
         flat_obj = bpy.data.objects.get(piece.flattened_object)
         assert flat_obj is not None
-        proxy = appearance._build_flat_proxy(flat_obj)
-        assert proxy is not None
+        flat_map = FlatMap.from_mesh(flat_obj.data)
+        assert flat_map is not None
 
-        target = appearance._map_direction_to_flat(
-            *proxy, Vector(piece.grain_anchor), Vector(piece.grain_direction)
-        )
+        target = flat_map.direction(Vector(piece.grain_anchor), Vector(piece.grain_direction))
         assert target is not None
         target_angle = math.degrees(math.atan2(target[1].y, target[1].x))
 
@@ -625,7 +606,7 @@ def test_fur_preview_mirrored_piece_alignment():
         eval_psys = sliced_obj.evaluated_get(depsgraph).particle_systems[0]
         p0 = eval_psys.particles[0]
         root, tip = p0.hair_keys[0].co, p0.hair_keys[-1].co
-        mapped = appearance._map_direction_to_flat(*proxy, root, (tip - root).normalized())
+        mapped = flat_map.direction(root, (tip - root).normalized())
         assert mapped is not None
         actual_angle = math.degrees(math.atan2(mapped[1].y, mapped[1].x))
 
@@ -636,7 +617,7 @@ def test_fur_preview_mirrored_piece_alignment():
         )
 
 
-@test("refresh_fur_preview: combed fur lifts slightly off the surface (normal_factor > 0) while keeping fur_length")
+@test("fur preview: combed fur lifts slightly off the surface (normal_factor > 0) while keeping fur_length")
 def test_fur_preview_combed_lift():
     import math
 
@@ -647,7 +628,7 @@ def test_fur_preview_combed_lift():
         piece.grain_anchor = (0.0, 0.0, 0.5)
         piece.has_grain_direction = True
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
 
     for piece in mesh_obj.seams_to_fur_pieces:
         sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -665,98 +646,55 @@ def test_fur_preview_combed_lift():
         )
 
 
-@test("clear_fur_preview removes the particle system and fur UV from every piece, and is safe to re-run")
-def test_clear_fur_preview():
-    _clean_scene()
-    mesh_obj = _flat_plane_with_piece()
-
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    piece = mesh_obj.seams_to_fur_pieces[0]
-    sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
-    assert len(sliced_obj.particle_systems) == 1
-
-    from bl_ext.user_default.seams_to_fur.operators import appearance
-
-    assert bpy.ops.seams_to_fur.clear_fur_preview() == {"FINISHED"}
-    assert len(sliced_obj.particle_systems) == 0, "clear_fur_preview should remove the particle system"
-    assert sliced_obj.modifiers.get(appearance.FUR_MODIFIER_NAME) is None
-    assert sliced_obj.data.uv_layers.get(appearance.FUR_UV_LAYER) is None, (
-        "clear_fur_preview should also remove the fur UV layer it wrote"
-    )
-    # Sliced Preview object itself must survive - this only undoes the fur,
-    # not seams_to_fur.clear_preview(kind='SLICED').
-    assert bpy.data.objects.get(sliced_obj.name) is not None
-
-    # Re-running with no fur applied should be a safe no-op, not an error.
-    assert bpy.ops.seams_to_fur.clear_fur_preview() == {"FINISHED"}
-
-
-@test("toggle_fur_preview is a cheap show_viewport flip; is_fur_stale reflects whether the Sliced Preview exists yet")
-def test_fur_preview_cache_toggle():
-    _clean_scene()
-    mesh_obj = _flat_plane_with_piece()
-
-    from bl_ext.user_default.seams_to_fur.operators import appearance
-
-    assert not appearance.is_fur_cached(mesh_obj)
-    assert appearance.is_fur_stale(mesh_obj), "no Sliced Preview built yet, so a refresh must build it first"
-
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    assert appearance.is_fur_cached(mesh_obj)
-    assert appearance.is_fur_visible(mesh_obj)
-    assert not appearance.is_fur_stale(mesh_obj), "the Sliced Preview now exists for every piece"
-
-    piece = mesh_obj.seams_to_fur_pieces[0]
-    sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
-    mod = sliced_obj.modifiers.get(appearance.FUR_MODIFIER_NAME)
-    assert mod is not None
-
-    assert bpy.ops.seams_to_fur.toggle_fur_preview() == {"FINISHED"}
-    assert not appearance.is_fur_visible(mesh_obj)
-    assert not mod.show_viewport
-    assert appearance.is_fur_cached(mesh_obj), "toggling off must not remove the particle system"
-
-    assert bpy.ops.seams_to_fur.toggle_fur_preview() == {"FINISHED"}
-    assert appearance.is_fur_visible(mesh_obj)
-    assert mod.show_viewport
-
-    assert bpy.ops.seams_to_fur.clear_fur_preview() == {"FINISHED"}
-    assert not appearance.is_fur_cached(mesh_obj)
-
-    # Deleting the Sliced Preview object makes a refresh stale again (it
-    # would need to rebuild it), and toggle on an uncached preview is a
-    # safe no-op, not an error.
-    assert bpy.ops.seams_to_fur.toggle_fur_preview() == {"CANCELLED"}
-
-
-@test("refreshing after a toggle-off restores visibility on every already-existing piece, not just newly-added ones")
-def test_fur_preview_refresh_restores_visibility_after_toggle_off():
+@test("leaving fur mode hides the fur without deleting it, coming back shows it on every piece")
+def test_fur_mode_switching():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import fur, links
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    assert appearance.is_fur_visible(mesh_obj)
+    def modifiers():
+        mods = [fur.piece_fur_modifier(mesh_obj, piece)[1] for piece in mesh_obj.seams_to_fur_pieces]
+        assert len(mods) == 2 and None not in mods
+        return mods
 
-    assert bpy.ops.seams_to_fur.toggle_fur_preview() == {"FINISHED"}
-    assert not appearance.is_fur_visible(mesh_obj)
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    assert all(mod.show_viewport and mod.show_render for mod in modifiers())
+    for mode in ("COLOR", "DISTORTION"):
+        assert bpy.ops.seams_to_fur.show_preview(mode=mode) == {"FINISHED"}
+        assert not any(mod.show_viewport or mod.show_render for mod in modifiers()), f"fur still shown in {mode} mode"
+    # Confirmed live on a real file once: only newly-created pieces came
+    # back, because a new modifier happens to start out visible.
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    assert all(mod.show_viewport and mod.show_render for mod in modifiers())
 
-    # Refreshing again is the user asking to see the fur preview - it must
-    # not leave any already-existing piece's modifier hidden from an
-    # earlier toggle-off. A brand new modifier defaults to show_viewport =
-    # True, so this bug only showed up on pieces that already had one:
-    # confirmed live on a real file where fur had been toggled off, two
-    # new pieces were split out, and a refresh afterward left only those
-    # two (freshly-created) pieces showing fur while every
-    # previously-toggled-off piece stayed invisible despite having a
-    # freshly re-synced particle system underneath.
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
-    assert appearance.is_fur_visible(mesh_obj)
-    for piece in mesh_obj.seams_to_fur_pieces:
-        sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
-        mod = sliced_obj.modifiers.get(appearance.FUR_MODIFIER_NAME)
-        assert mod is not None and mod.show_viewport, f"{piece.name}'s fur modifier is still hidden after refresh"
+    # A grain direction set in another mode is combed the same as one set
+    # while the fur is on screen.
+    def comb():
+        return [
+            tuple(round(c, 4) for item in links.preview_object(mesh_obj, piece).data.uv_layers[fur.FUR_UV_LAYER].data for c in item.uv)
+            for piece in mesh_obj.seams_to_fur_pieces
+        ]
+
+    def set_grain(direction):
+        for piece in mesh_obj.seams_to_fur_pieces:
+            piece.grain_anchor = piece.sample_point
+            piece.has_grain_direction = True
+            piece.grain_direction = direction
+
+    set_grain((0.6, 0.8, 0.0))
+    shown = comb()
+    set_grain((1.0, 0.0, 0.0))
+    assert comb() != shown
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    set_grain((0.6, 0.8, 0.0))
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
+    assert comb() == shown, "fur set up while hidden is combed differently"
+
+    # Hiding and re-showing the whole preview keeps it too.
+    assert bpy.ops.seams_to_fur.toggle_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.toggle_preview() == {"FINISHED"}
+    assert all(mod.show_viewport for mod in modifiers())
 
 
 def _cube_with_seam_loop():
@@ -782,7 +720,7 @@ def _cube_with_seam_loop():
     return mesh_obj
 
 
-@test("fur preview stays in sync after a seam curve edit reshapes a piece, instead of fur rendering on stale Sliced Preview geometry")
+@test("fur preview stays in sync after a seam curve edit reshapes a piece, instead of fur rendering on stale 3D preview geometry")
 def test_fur_preview_rebuilds_after_seam_edit():
     import bmesh
 
@@ -792,7 +730,7 @@ def test_fur_preview_rebuilds_after_seam_edit():
     mesh_obj = _cube_with_seam_loop()
     piece = mesh_obj.seams_to_fur_pieces[0]
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
     verts_before = [tuple(v.co) for v in sliced_obj.data.vertices]
 
@@ -810,13 +748,13 @@ def test_fur_preview_rebuilds_after_seam_edit():
     curve_obj.data.update()
     bm.free()
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
     sliced_obj_after = bpy.data.objects.get(f"{mesh_obj.name}.{piece.name}.sliced")
     assert sliced_obj_after is not None
     verts_after = [tuple(v.co) for v in sliced_obj_after.data.vertices]
 
     assert verts_after != verts_before, (
-        "Sliced Preview geometry (and therefore the fur built on it) must be rebuilt after a seam "
+        "3D preview geometry (and therefore the fur built on it) must be rebuilt after a seam "
         "edit changes the cut - it must not be left stale just because an object with this piece's "
         "name already existed"
     )
@@ -855,54 +793,22 @@ def _mirrored_plane_two_pieces():
     return mesh_obj
 
 
-@test("refresh/clear_preview(kind=CUT) builds one cut mesh with marked seam edges and removes it")
-def test_cut_preview_show_hide():
-    _clean_scene()
-    mesh_obj = _cube_with_seam_loop()
-
-    from bl_ext.user_default.seams_to_fur.operators import preview
-
-    assert not mesh_obj.hide_get(), "base mesh should start visible"
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-
-    coll_name = f"{preview.CUT_PREVIEW_COLLECTION_PREFIX}{mesh_obj.name}"
-    coll = bpy.data.collections.get(coll_name)
-    assert coll is not None, "cut preview collection was not created"
-    assert len(coll.objects) == 1, f"expected exactly one cut object, got {len(coll.objects)}"
-
-    cut_obj = bpy.data.objects.get(f"{mesh_obj.name}.cut")
-    assert cut_obj is not None and cut_obj.type == "MESH"
-    # The resolved seam must be present as actual marked mesh edges.
-    n_seam = sum(1 for e in cut_obj.data.edges if e.use_seam)
-    assert n_seam > 0, "cut preview mesh has no edges marked use_seam"
-    # Placed at the source mesh's own 3D transform.
-    assert cut_obj.matrix_world == mesh_obj.matrix_world
-    # The base mesh occupies the exact same 3D space as the cut preview -
-    # it must get out of the way so the preview is actually clickable.
-    assert mesh_obj.hide_get(), "base mesh should be hidden while the cut preview is shown"
-
-    # Re-running updates in place rather than stacking duplicates.
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-    assert len(bpy.data.collections[coll_name].objects) == 1
-
-    assert bpy.ops.seams_to_fur.clear_preview(kind="CUT") == {"FINISHED"}
-    assert bpy.data.collections.get(coll_name) is None, "cut preview collection not removed"
-    assert bpy.data.objects.get(f"{mesh_obj.name}.cut") is None, "cut preview object not removed"
-    assert not mesh_obj.hide_get(), "base mesh should be restored once the cut preview is hidden"
-
-
-@test("refresh/clear_preview(kind=SLICED) builds one still-3D object per piece and removes them")
+@test("show/clear_preview builds one still-3D object per piece and removes them")
 def test_sliced_preview_show_hide():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
 
     from bl_ext.user_default.seams_to_fur.operators import preview
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
+    assert not mesh_obj.hide_get(), "base mesh should start visible"
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    # Both occupy the same space, so the mesh has to get out of the way for
+    # the preview to be clickable.
+    assert mesh_obj.hide_get(), "base mesh should be hidden while the preview is shown"
 
-    coll_name = f"{preview.SLICED_COLLECTION_PREFIX}{mesh_obj.name}"
+    coll_name = f"{preview.PREVIEW_COLLECTION_PREFIX}{mesh_obj.name}"
     coll = bpy.data.collections.get(coll_name)
-    assert coll is not None, "sliced preview collection was not created"
+    assert coll is not None, "3D preview collection was not created"
     assert len(coll.objects) == 2, f"expected one sliced object per piece (2), got {len(coll.objects)}"
 
     for obj in coll.objects:
@@ -910,107 +816,92 @@ def test_sliced_preview_show_hide():
         assert len(obj.data.materials) == 1, "each sliced object should carry its own piece material"
         assert obj.matrix_world == mesh_obj.matrix_world, "sliced object not at source's 3D transform"
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
     assert len(bpy.data.collections[coll_name].objects) == 2, "re-running stacked duplicate sliced objects"
 
-    assert bpy.ops.seams_to_fur.clear_preview(kind="SLICED") == {"FINISHED"}
-    assert bpy.data.collections.get(coll_name) is None, "sliced preview collection not removed"
-    assert not mesh_obj.hide_get(), "base mesh should be restored once the sliced preview is hidden"
+    assert bpy.ops.seams_to_fur.clear_preview() == {"FINISHED"}
+    assert bpy.data.collections.get(coll_name) is None, "3D preview collection not removed"
+    assert not mesh_obj.hide_get(), "base mesh should be restored once the 3D preview is hidden"
 
 
-@test("cut/distortion/sliced previews are mutually exclusive and hide/restore the base mesh")
-def test_same_shape_previews_mutually_exclusive():
+@test("the display modes are views of the same objects, and only the first one cuts the mesh")
+def test_modes_share_objects():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
 
-    from bl_ext.user_default.seams_to_fur.operators import preview
+    from bl_ext.user_default.seams_to_fur.operators import cutting, distortion, links
 
-    def visible_prefixes():
-        return {
-            prefix
-            for prefix in preview.SAME_SHAPE_COLLECTION_PREFIXES
-            if preview.is_preview_visible(mesh_obj, prefix)
-        }
-
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-    assert visible_prefixes() == {preview.CUT_PREVIEW_COLLECTION_PREFIX}
-    assert mesh_obj.hide_get()
-
-    # Showing the sliced preview next must hide (not delete - it stays
-    # cached) the cut preview (same 3D space) rather than leaving both
-    # visible at once, and the base mesh must stay hidden throughout since
-    # a same-shape preview is still up.
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
-    assert visible_prefixes() == {preview.SLICED_COLLECTION_PREFIX}
-    assert mesh_obj.hide_get()
-    assert bpy.data.collections.get(f"{preview.CUT_PREVIEW_COLLECTION_PREFIX}{mesh_obj.name}") is not None, (
-        "cut preview should still be cached (hidden, not deleted) after switching to sliced"
-    )
-
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="DISTORTION") == {"FINISHED"}
-    assert visible_prefixes() == {preview.DISTORTION_COLLECTION_PREFIX}
-    assert mesh_obj.hide_get()
-
-    assert bpy.ops.seams_to_fur.clear_preview(kind="DISTORTION") == {"FINISHED"}
-    assert visible_prefixes() == set()
-    assert not mesh_obj.hide_get(), "base mesh should be restored once no same-shape preview remains"
+    cutting._cuts.clear()
+    cuts = []
+    original = cutting._make_cut
+    cutting._make_cut = lambda *args: cuts.append(1) or original(*args)
+    try:
+        shown = []
+        for mode in ("COLOR", "DISTORTION", "FUR", "COLOR"):
+            assert bpy.ops.seams_to_fur.show_preview(mode=mode) == {"FINISHED"}
+            assert mesh_obj.seams_to_fur_preview_mode == mode
+            assert mesh_obj.hide_get()
+            shown.append({obj.name: obj.data.name for obj in links.preview_objects(mesh_obj)})
+            for piece in mesh_obj.seams_to_fur_pieces:
+                material = links.preview_object(mesh_obj, piece).data.materials[0]
+                if mode == "DISTORTION":
+                    assert material.name == distortion.DISTORTION_MATERIAL
+                else:
+                    assert material.name == f"STF Piece {piece.uuid[:8]}"
+        assert all(names == shown[0] for names in shown) and len(shown[0]) == 2
+        assert len(cuts) == 1, f"the mesh was cut {len(cuts)} times"
+    finally:
+        cutting._make_cut = original
 
 
-@test("toggle_preview is a cheap visibility flip; refresh skips recompute when nothing changed; clear deletes")
+@test("toggle_preview only flips visibility; showing again rebuilds only what changed; clear deletes")
 def test_preview_cache_toggle_refresh_clear():
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
 
-    from bl_ext.user_default.seams_to_fur.operators import preview
+    from bl_ext.user_default.seams_to_fur.operators import cutting, links, preview
 
-    prefix = preview.CUT_PREVIEW_COLLECTION_PREFIX
+    def stale():
+        return preview.is_stale(mesh_obj, cutting.current_signature(bpy.context, mesh_obj))
 
-    assert not preview.is_preview_cached(mesh_obj, prefix)
-    assert preview.is_preview_stale(mesh_obj, prefix), "nothing cached yet, so a refresh must be a real build"
+    def meshes():
+        """{piece name: vertex positions}, tagging each mesh so a rebuild shows"""
+        return {o.name: len(o.data.vertices) for o in links.preview_objects(mesh_obj)}
 
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-    assert preview.is_preview_cached(mesh_obj, prefix)
-    assert preview.is_preview_visible(mesh_obj, prefix)
-    assert not preview.is_preview_stale(mesh_obj, prefix), "nothing changed since the refresh that just ran"
+    assert not preview.is_built(mesh_obj) and stale()
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    assert preview.is_built(mesh_obj) and preview.is_visible(mesh_obj) and not stale()
 
-    cut_obj = bpy.data.objects[f"{mesh_obj.name}.cut"]
-    original_mesh = cut_obj.data
+    # Toggling never touches the objects.
+    assert bpy.ops.seams_to_fur.toggle_preview() == {"FINISHED"}
+    assert not preview.is_visible(mesh_obj) and preview.is_built(mesh_obj)
+    assert not mesh_obj.hide_get(), "base mesh should be back while the preview is hidden"
+    assert bpy.ops.seams_to_fur.toggle_preview() == {"FINISHED"}
+    assert preview.is_visible(mesh_obj) and mesh_obj.hide_get()
 
-    # A second refresh with nothing changed must be a true no-op - same
-    # mesh datablock, not rebuilt from scratch.
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
-    assert bpy.data.objects[f"{mesh_obj.name}.cut"].data is original_mesh
-
-    # Toggle off/on never touches the cached object at all.
-    assert bpy.ops.seams_to_fur.toggle_preview(kind="CUT") == {"FINISHED"}
-    assert not preview.is_preview_visible(mesh_obj, prefix)
-    assert preview.is_preview_cached(mesh_obj, prefix), "toggling off must not delete the cached preview"
-    assert not mesh_obj.hide_get(), "base mesh should be restored once no same-shape preview is visible"
-
-    assert bpy.ops.seams_to_fur.toggle_preview(kind="CUT") == {"FINISHED"}
-    assert preview.is_preview_visible(mesh_obj, prefix)
-    assert mesh_obj.hide_get()
-
-    # Changing the source geometry invalidates the cache. Edited directly
-    # (not via bpy.ops.object.mode_set(mode="EDIT")) since the base mesh is
-    # currently hidden - refresh_preview hid it to get it out of the way of
-    # the same-shape cut preview - and entering Edit Mode on a hidden
-    # object is a silent no-op.
+    # Reshape everything below the seam: only that piece's object is rebuilt.
+    # (An attribute on the mesh doesn't survive a rebuild.)
+    for obj in links.preview_objects(mesh_obj):
+        obj.data.attributes.new("mark", "FLOAT", "POINT")
     for v in mesh_obj.data.vertices:
-        v.co = v.co * 1.3
+        if v.co.z < 0:
+            v.co.z -= 0.2
     mesh_obj.data.update()
-    assert preview.is_preview_stale(mesh_obj, prefix), "resizing the base mesh should invalidate the cached cut"
+    assert stale(), "editing the mesh should make the preview stale"
+    before = meshes()
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    assert not stale() and set(meshes()) == set(before)
+    kept = [o for o in links.preview_objects(mesh_obj) if "mark" in o.data.attributes]
+    assert len(kept) == 1, f"expected only the reshaped piece to be rebuilt, {len(kept)} of 2 kept"
 
-    assert bpy.ops.seams_to_fur.clear_preview(kind="CUT") == {"FINISHED"}
-    assert not preview.is_preview_cached(mesh_obj, prefix)
-    assert bpy.data.objects.get(f"{mesh_obj.name}.cut") is None
-
-    # toggle/clear on an uncached preview are safe no-ops, not errors.
-    assert bpy.ops.seams_to_fur.toggle_preview(kind="CUT") == {"CANCELLED"}
-    assert bpy.ops.seams_to_fur.clear_preview(kind="CUT") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.clear_preview() == {"FINISHED"}
+    assert not preview.is_built(mesh_obj) and not mesh_obj.hide_get()
+    # Nothing to toggle or clear any more.
+    assert not bpy.ops.seams_to_fur.toggle_preview.poll()
+    assert not bpy.ops.seams_to_fur.clear_preview.poll()
 
 
-@test("sync_piece_colors: two MIRRORED pieces with different colors get different, non-bled materials on the cut mesh")
+@test("sync_piece_colors: two MIRRORED pieces with different colors get different materials")
 def test_sync_piece_colors_mirrored():
     _clean_scene()
     mesh_obj = _mirrored_plane_two_pieces()
@@ -1021,35 +912,15 @@ def test_sync_piece_colors_mirrored():
 
     assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
 
-    from bl_ext.user_default.seams_to_fur.operators import preview
-
-    cut_obj = bpy.data.objects.get(f"{mesh_obj.name}.cut")
-    assert cut_obj is not None, "sync_piece_colors did not build the exact cut mesh"
-    cut_mesh = cut_obj.data
-
-    assert len(cut_mesh.materials) == 2, "expected one material slot per piece on the cut mesh"
-    slot_colors = [tuple(m.diffuse_color) for m in cut_mesh.materials]
-    assert slot_colors[0] != slot_colors[1], f"the two piece materials are not distinct: {slot_colors}"
-
-    # Each mirror half (x>0 vs x<0) must be entirely on ONE slot, and the two
-    # halves must be on DIFFERENT slots - i.e. no bleed, and the two mirrored
-    # pieces really do carry their two different colors.
-    slots_by_side = {"right": set(), "left": set()}
-    for poly in cut_mesh.polygons:
-        cx = sum(cut_mesh.vertices[i].co.x for i in poly.vertices) / len(poly.vertices)
-        slots_by_side["right" if cx > 0 else "left"].add(poly.material_index)
-
-    assert len(slots_by_side["right"]) == 1, f"right half bled across slots: {slots_by_side['right']}"
-    assert len(slots_by_side["left"]) == 1, f"left half bled across slots: {slots_by_side['left']}"
-    assert slots_by_side["right"] != slots_by_side["left"], (
-        "both mirror halves collapsed onto the SAME material - the mirrored-coloring bug is NOT fixed"
-    )
-
-    right_color = slot_colors[next(iter(slots_by_side["right"]))]
-    left_color = slot_colors[next(iter(slots_by_side["left"]))]
-    assert right_color != left_color, (
-        f"mirror halves ended up the same color ({right_color}) despite different piece.color values"
-    )
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    sides = []
+    for piece in mesh_obj.seams_to_fur_pieces:
+        piece_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
+        assert tuple(piece_obj.data.materials[0].diffuse_color) == tuple(piece.color)
+        xs = [v.co.x for v in piece_obj.data.vertices]
+        assert max(xs) < 1e-6 or min(xs) > -1e-6, "a piece spans both mirror halves"
+        sides.append(max(xs) > 0.5)
+    assert sorted(sides) == [False, True], "both pieces ended up on the same half"
 
     # The base (pre-mirror) mesh only has one half of the faces and can't
     # represent both mirrored pieces at all, so it must never be colored.
@@ -1074,11 +945,6 @@ def test_auto_color_toggle():
     # update callback calls sync_piece_colors itself - no separate button).
     mesh_obj.seams_to_fur_auto_color = True
 
-    # Track one piece by UUID, not index - a sync can internally re-run
-    # compute_islands (island_cache miss), which re-syncs (clears +
-    # rebuilds) seams_to_fur_pieces and doesn't guarantee index order is
-    # preserved (only piece identity, via UUID, is) - see islands.py's
-    # nearest-centroid re-matching.
     tracked_uuid = mesh_obj.seams_to_fur_pieces[0].uuid
     piece_colors = {p.uuid: tuple(p.color) for p in mesh_obj.seams_to_fur_pieces}
     assert len(set(piece_colors.values())) == len(piece_colors), (
@@ -1089,12 +955,8 @@ def test_auto_color_toggle():
         assert max(r, g, b) - min(r, g, b) > 0.05, f"color looks unsaturated/gray: {color}"
         assert a == 1.0
 
-    cut_obj = bpy.data.objects.get(f"{mesh_obj.name}.cut")
-    assert cut_obj is not None, "turning on auto-color did not trigger the sync/cut-mesh rebuild"
-    cut_mats = [tuple(m.diffuse_color) for m in cut_obj.data.materials]
-    assert set(cut_mats) == set(piece_colors.values()), (
-        f"cut mesh materials {cut_mats} don't reflect the auto-assigned piece colors {piece_colors}"
-    )
+    materials = {uuid: tuple(bpy.data.materials[f"STF Piece {uuid[:8]}"].diffuse_color) for uuid in piece_colors}
+    assert materials == piece_colors, f"materials {materials} don't have the auto-assigned colors {piece_colors}"
 
     # While the toggle stays on, a manual edit gets overridden the next
     # time colors are (re)synced - that's the whole point of "override".
@@ -1118,100 +980,60 @@ def test_auto_color_toggle():
     )
 
 
-@test("sync_piece_colors reuses the cached cut after a bake instead of re-cutting (Bug 1)")
-def test_sync_piece_colors_reuses_cache():
+@test("coloring never cuts the mesh, and flattening and the preview share one cut")
+def test_one_cut():
     _clean_scene()
-
-    # A cube with an inset top-face seam loop: two islands, and - crucially -
-    # a real seam curve, so the cut pipeline (resolve_curve_seam_edges) truly
-    # runs and is worth caching. A bare plane has no seam curve to resolve.
     mesh_obj = _cube_with_seam_loop()
 
-    from bl_ext.user_default.seams_to_fur.geometry import island_cache, islands
+    from bl_ext.user_default.seams_to_fur.operators import cutting
 
-    # Count real cut runs by wrapping the (shared) module-level function that
-    # every caller - including flatten.compute_islands, which the color sync
-    # now routes through on a cache miss - resolves off this module.
-    calls = {"n": 0}
-    original = islands.resolve_curve_seam_edges
-
-    def counting(*args, **kwargs):
-        calls["n"] += 1
-        return original(*args, **kwargs)
-
-    islands.resolve_curve_seam_edges = counting
+    cuts = []
+    original = cutting._make_cut
+    cutting._make_cut = lambda *args: cuts.append(1) or original(*args)
     try:
-        # flatten_all already populated the cache, AND (via sync_piece_colors
-        # being called at least once elsewhere in this run) the cut-mesh
-        # object may or may not exist yet for *this* mesh_obj - build it
-        # once up front so the cache-hit path below has nothing left to do.
+        assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
         assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
-        calls["n"] = 0
-
-        # With nothing seam-relevant changed and the cut-mesh object already
-        # present, coloring by piece again must NOT re-run the expensive cut.
+        assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
+        assert not cuts, "cut an unchanged mesh again"
+        cutting._cuts.clear()
         assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
-        assert calls["n"] == 0, (
-            f"sync_piece_colors re-ran the full cut {calls['n']}x despite an "
-            f"unchanged mesh, seam curve, and already-built cut mesh - the "
-            f"cache isn't being reused"
-        )
-        # A second identical sync (e.g. after only a color tweak) is free too.
-        assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
-        assert calls["n"] == 0
-
-        # Sanity that the counter and the cache actually gate the cut: with a
-        # cold cache, the very same sync must fall back to a real cut.
-        island_cache.clear()
-        calls["n"] = 0
-        assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
-        assert calls["n"] >= 1, "with a cold cache, sync_piece_colors must run the cut once"
+        assert not cuts, "coloring doesn't need the cut at all"
+        assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
+        assert len(cuts) == 1
     finally:
-        islands.resolve_curve_seam_edges = original
+        cutting._make_cut = original
 
 
-@test("sync_piece_colors: a cache-miss rebuild of the Sliced Preview objects doesn't leave already-applied fur broken")
-def test_sync_piece_colors_cache_miss_preserves_fur():
-    # sync_piece_colors's cache-miss path rebuilds each Sliced Preview
-    # object's mesh data from scratch (build_sliced_preview_objects calls
-    # mesh.clear_geometry() then from_pydata) - confirmed live on a real
-    # project file that this wipes the fur UV layer and collapses the
-    # material slots back to just the piece material, while the fur
-    # particle-system modifier itself (an object-level, not mesh-data,
-    # property) survives untouched - now silently pointing at a UV layer
-    # and material slot that no longer exist. This looked like "assigning
-    # a color breaks the fur/grain direction on every piece" even though
-    # the underlying piece.grain_direction data was untouched.
+@test("rebuilding the 3D pieces while fur is shown brings the fur back intact")
+def test_rebuild_preserves_fur():
+    # A rebuild wipes the mesh's UV layer and material slots, but not the
+    # particle modifier, which is on the object. It used to be left pointing
+    # at things that no longer existed.
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
     for piece in mesh_obj.seams_to_fur_pieces:
         piece.grain_direction = (0.0, 1.0, 0.0)
         piece.grain_anchor = (0.0, 0.0, 0.5)
         piece.has_grain_direction = True
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
-    from bl_ext.user_default.seams_to_fur.geometry import island_cache
+    from bl_ext.user_default.seams_to_fur.operators import fur, links, preview
 
     grain_before = {p.uuid: tuple(p.grain_direction) for p in mesh_obj.seams_to_fur_pieces}
-
-    island_cache.clear()  # force the next sync_piece_colors onto the rebuild path
-    assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
-
-    grain_after = {p.uuid: tuple(p.grain_direction) for p in mesh_obj.seams_to_fur_pieces}
-    assert grain_before == grain_after, "the rebuild's own UUID carryover must still preserve grain_direction"
+    del links.get_collection(links.PREVIEW_COLLECTION_PREFIX, mesh_obj)[links.PREVIEW_SIGNATURE_PROP]
+    for obj in links.preview_objects(mesh_obj):
+        del obj[links.ISLAND_HASH_PROP]
+    preview.show_pieces(bpy.context, mesh_obj)  # what the grain tool does
+    assert {p.uuid: tuple(p.grain_direction) for p in mesh_obj.seams_to_fur_pieces} == grain_before
 
     for piece in mesh_obj.seams_to_fur_pieces:
-        sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
-        uv = sliced_obj.data.uv_layers.get(appearance.FUR_UV_LAYER)
-        assert uv is not None, f"{piece.name}: fur UV layer must survive (or be rebuilt after) a Sliced Preview rebuild"
-        assert len(sliced_obj.particle_systems) == 1
-        settings = sliced_obj.particle_systems[0].settings
-        assert settings.tangent_factor > 0.0, f"{piece.name}: should still be combed via tangent_factor, not reset to normal-only"
-        mat_name = settings.material_slot
-        assert sliced_obj.data.materials.get(mat_name) is not None, (
-            f"{piece.name}: fur particle system's material_slot must reference a real material slot on the rebuilt mesh"
-        )
+        piece_obj = links.preview_object(mesh_obj, piece)
+        uv = piece_obj.data.uv_layers.get(fur.FUR_UV_LAYER)
+        assert uv is not None and any(tuple(item.uv) != (0.0, 0.0) for item in uv.data)
+        assert len(piece_obj.particle_systems) == 1
+        settings = piece_obj.particle_systems[0].settings
+        assert settings.tangent_factor > 0.0, f"{piece.name}: no longer combed"
+        assert piece_obj.data.materials.get(settings.material_slot) is not None
 
 
 @test("set_fur_length: quick-set writes to the active piece's fur_length when nothing is selected in the viewport")
@@ -1230,7 +1052,7 @@ def test_set_fur_length():
 def test_set_fur_length_viewport_selection():
     _clean_scene()
     mesh_obj = _mirrored_plane_two_pieces()
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
 
     bpy.ops.object.select_all(action="DESELECT")
     for piece in mesh_obj.seams_to_fur_pieces:
@@ -1264,7 +1086,7 @@ def test_apply_swatch_color_viewport_selection():
     _clean_scene()
     mesh_obj = _mirrored_plane_two_pieces()
     mesh_obj.seams_to_fur_auto_color = True
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="SLICED") == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
 
     bpy.ops.object.select_all(action="DESELECT")
     for piece in mesh_obj.seams_to_fur_pieces:
@@ -1299,16 +1121,16 @@ def test_apply_swatch_color_no_selection():
 def test_live_refresh_color():
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
     piece = mesh_obj.seams_to_fur_pieces[0]
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import fur
 
-    mat = bpy.data.materials.get(f"{appearance.FUR_MATERIAL_NAME} {piece.uuid[:8]}")
+    mat = bpy.data.materials.get(f"{fur.FUR_MATERIAL_NAME} {piece.uuid[:8]}")
     bsdf = mat.node_tree.nodes.get("Hair BSDF")
 
     # A plain property assignment (what the color-picker widget does) must
-    # trigger the update callback - no explicit refresh_fur_preview call here.
+    # trigger the update callback - no explicit refresh here.
     piece.color = (0.2, 0.4, 0.9, 1.0)
     assert abs(bsdf.inputs["Color"].default_value[0] - 0.2) < 1e-5
     assert abs(bsdf.inputs["Color"].default_value[1] - 0.4) < 1e-5
@@ -1327,7 +1149,7 @@ def test_live_refresh_fur_length():
         piece.grain_direction = (0.0, 1.0, 0.0)
         piece.grain_anchor = (0.0, 0.0, 0.5)
         piece.has_grain_direction = True
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
 
     piece = mesh_obj.seams_to_fur_pieces[0]
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -1360,19 +1182,19 @@ def test_live_refresh_grain_direction_commit():
     # behavior - see set_grain_direction's own tests for that part).
     _clean_scene()
     mesh_obj = _cube_with_seam_loop()
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
 
     piece = mesh_obj.seams_to_fur_pieces[0]
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
     settings_before = sliced_obj.particle_systems[0].settings
     assert settings_before.tangent_factor == 0.0, "no grain direction yet - should still be normal-only"
 
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import fur
 
     piece.grain_anchor = (0.0, 0.0, 0.5)
     piece.grain_direction = (0.0, 1.0, 0.0)
     piece.has_grain_direction = True
-    appearance.refresh_piece_fur_full(bpy.context, mesh_obj, piece)
+    fur.refresh_piece_fur_full(bpy.context, mesh_obj, piece)
 
     piece = next(p for p in mesh_obj.seams_to_fur_pieces if p.uuid == piece.uuid)  # re-fetch, refresh may re-sync pieces
     sliced_obj = bpy.data.objects[f"{mesh_obj.name}.{piece.name}.sliced"]
@@ -1385,12 +1207,12 @@ def test_live_refresh_noop_when_fur_not_shown():
     _clean_scene()
     mesh_obj = _flat_plane_with_piece()
     piece = mesh_obj.seams_to_fur_pieces[0]
-    # No refresh_fur_preview call - no fur modifier exists on the sliced object (if any).
+    # No fur preview - no fur modifier exists on the sliced object (if any).
     piece.color = (0.3, 0.6, 0.1, 1.0)
     piece.fur_length = 0.05
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import fur
 
-    appearance.refresh_piece_fur_full(bpy.context, mesh_obj, piece)  # must not raise
+    fur.refresh_piece_fur_full(bpy.context, mesh_obj, piece)  # must not raise
 
 
 def run_all():

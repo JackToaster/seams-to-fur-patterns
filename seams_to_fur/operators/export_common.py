@@ -10,7 +10,9 @@ from mathutils import Vector
 
 from ..fur_colors import nearest_swatch_name
 from ..geometry import block_arrow, boundary, export_layout, polygon_offset, simplify, text_fit
-from . import appearance, flatten, links, target
+from ..geometry.flat_map import FlatMap
+from . import links, target
+from . import pieces as piece_list
 
 # Pieces smaller than this (sew-line area) are skipped entirely - a
 # defensive catch for a genuinely-degenerate sliver artifact, not a
@@ -104,7 +106,7 @@ def _local_dir_to_mm_2d(mat, direction_local):
 def _piece_display_name(piece):
     """piece.name without a redundant leading "Piece " - every piece is
     already labeled "Piece ##" by construction (see
-    geometry.islands.sync_piece_settings), so the export title only needs
+    operators.pieces.sync), so the export title only needs
     the number. Falls back to the full name unchanged for a piece a user
     has renamed to something that doesn't start with "Piece " - still a
     sensible label, just not shortened."""
@@ -140,14 +142,14 @@ def _point_along_polyline(points, target_length):
     return points[-1], (points[-1][0] - points[-2][0], points[-1][1] - points[-2][1])
 
 
-def _run_to_mm_polyline(run_points_local, flat_obj, proxy, mat, mm_scale):
+def _run_to_mm_polyline(run_points_local, flat_obj, flat_map, mat, mm_scale):
     """A seam_partners run (3D points in the source mesh's own local space)
-    mapped through this piece's own flat proxy into mm-space 2D points on
+    mapped through this piece's own flat map into mm-space 2D points on
     its flattened output - the same 3D<->2D correspondence the grain-
-    direction arrows already use (appearance._map_point_to_flat)."""
+    direction arrows already use (geometry.flat_map)."""
     points_mm = []
     for co in run_points_local:
-        mapped = appearance._map_point_to_flat(*proxy, co)
+        mapped = flat_map.point(co)
         if mapped is None:
             continue
         points_mm.append(_local_to_mm(mat, mm_scale, mapped))
@@ -187,13 +189,13 @@ def _closest_point_on_boundary(pt, boundary_mm):
     return best_point, best_tangent
 
 
-def _notches_for_piece(piece, flat_obj, proxy, mat, mm_scale, boundary_mm):
+def _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm):
     notches = []
     for partner in piece.seam_partners:
         run_points_local = [Vector(p.co) for p in partner.points]
         if len(run_points_local) < 2:
             continue
-        points_mm = _run_to_mm_polyline(run_points_local, flat_obj, proxy, mat, mm_scale)
+        points_mm = _run_to_mm_polyline(run_points_local, flat_obj, flat_map, mat, mm_scale)
         if len(points_mm) < 2:
             continue
 
@@ -219,7 +221,7 @@ def _notches_for_piece(piece, flat_obj, proxy, mat, mm_scale, boundary_mm):
     return notches
 
 
-def _seam_labels_for_piece(piece, flat_obj, proxy, mat, mm_scale, piece_by_uuid, boundary_mm):
+def _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm):
     """One label per seam_partners run long enough to bother marking (same
     threshold as notches - a run too short for a notch is too short to fit
     readable text along either): a polyline inset SEAM_LABEL_INSET_MM
@@ -241,7 +243,7 @@ def _seam_labels_for_piece(piece, flat_obj, proxy, mat, mm_scale, piece_by_uuid,
         run_points_local = [Vector(p.co) for p in partner.points]
         if len(run_points_local) < 2:
             continue
-        points_mm = _run_to_mm_polyline(run_points_local, flat_obj, proxy, mat, mm_scale)
+        points_mm = _run_to_mm_polyline(run_points_local, flat_obj, flat_map, mat, mm_scale)
         n = len(points_mm)
         if n < 2:
             continue
@@ -314,10 +316,10 @@ def _seam_labels_for_piece(piece, flat_obj, proxy, mat, mm_scale, piece_by_uuid,
     return labels
 
 
-def _grainline_for_piece(piece, flat_obj, proxy, mat, mm_scale, boundary_mm):
-    if not piece.has_grain_direction or proxy is None or len(boundary_mm) < 3:
+def _grainline_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm):
+    if not piece.has_grain_direction or flat_map is None or len(boundary_mm) < 3:
         return None
-    mapped = appearance._map_direction_to_flat(*proxy, Vector(piece.grain_anchor), Vector(piece.grain_direction))
+    mapped = flat_map.direction(Vector(piece.grain_anchor), Vector(piece.grain_direction))
     if mapped is None:
         return None
     _anchor_2d_local, direction_2d_local = mapped
@@ -418,26 +420,20 @@ def export_blocker(context, mesh_obj):
     """Why this mesh's flattened pieces can't be exported as they are, or
     None if they're up to date. Cutting real fabric from an outdated pattern
     is worse than having to click Flatten All first."""
-    signature = flatten.current_signature(context, mesh_obj)
-
-    failed, outdated = [], []
-    for piece in mesh_obj.seams_to_fur_pieces:
-        if piece.flatten_dirty or links.flat_object(mesh_obj, piece) is None:
-            (failed if piece.error_message else outdated).append(piece)
+    outdated = piece_list.outdated(context, mesh_obj)
+    failed = [p for p in outdated if p.error_message]
     if failed:
         details = "; ".join(f"'{p.name}': {p.error_message}" for p in failed)
         return f"Not exported - these pieces failed to flatten: {details}"
+    if len(outdated) == len(mesh_obj.seams_to_fur_pieces) and outdated:
+        return (
+            "Not exported - the mesh, its modifiers or its seams have changed since the last "
+            "flatten. Run Flatten All first"
+        )
     if outdated:
         return (
             f"Not exported - out of date since the last flatten: "
             f"{_quoted(p.name for p in outdated)}. Run Flatten All first"
-        )
-    # The dirty flags are only as good as the last cut: moving a seam or
-    # editing the mesh doesn't set them by itself.
-    if mesh_obj.seams_to_fur_cut_signature != signature:
-        return (
-            "Not exported - the mesh, its modifiers or its seams may have changed since "
-            "the last flatten. Run Flatten All first"
         )
     return None
 
@@ -596,11 +592,11 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
         piece_width_mm = max(xs) - min(xs)
         available_width_mm = piece_width_mm * LABEL_WIDTH_FRACTION
 
-        proxy = appearance._build_flat_proxy(flat_obj)
+        flat_map = FlatMap.from_mesh(flat_obj.data)
 
         grainline_mm = (
-            _grainline_for_piece(piece, flat_obj, proxy, mat, mm_scale, boundary_mm)
-            if proxy is not None
+            _grainline_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm)
+            if flat_map is not None
             else None
         )
 
@@ -613,8 +609,8 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
         label_font_size_mm = text_fit.fit_font_size(label_text, available_width_mm, LABEL_MAX_FONT_MM, LABEL_MIN_FONT_MM)
 
         seam_labels = (
-            _seam_labels_for_piece(piece, flat_obj, proxy, mat, mm_scale, piece_by_uuid, boundary_mm)
-            if proxy is not None
+            _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm)
+            if flat_map is not None
             else []
         )
 
@@ -633,7 +629,7 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
             "grainline_mm": grainline_mm,
             "grainline_arrow_mm": _grainline_arrow_for_piece(boundary_mm, grainline_mm),
             "notches_mm": (
-                _notches_for_piece(piece, flat_obj, proxy, mat, mm_scale, boundary_mm) if proxy is not None else []
+                _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm) if flat_map is not None else []
             ),
             "seam_labels": seam_labels,
         }

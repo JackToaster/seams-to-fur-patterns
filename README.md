@@ -19,21 +19,21 @@ put together.
 
 - **Non-destructive seam marking** — draw a seam curve directly on the
   mesh surface; edit it any time (add/move/delete points) and only the
-  piece(s) it affects get re-baked.
+  piece(s) it affects get flattened again. Seams can cross and meet freely.
 - **Distortion-bounded flattening** via BFF, with a **distortion preview**
   (shown on the curved model itself) colored on a real physical stretch-
   percentage scale, tuned for a heavy knit fur backing.
 - **Seam allowance** — a per-piece offset (grow/shrink) generates a
   separate cut-line boundary, live, without touching the reference
   flattened shape.
-- **Grain/fur direction** — click-drag directly on the sliced 3D preview
+- **Grain/fur direction** — click-drag directly on the 3D preview
   to set a piece's fabric grain direction (with mirror-piece editing);
   mapped onto the flattened 2D piece and into the export as a real
   double-headed grainline arrow.
 - **Per-piece color**, matched against a real 66-color faux-fur swatch
   catalog, with a picker panel (select piece(s) in the list or viewport,
   click a swatch) and a live particle-hair preview of length/color/grain
-  on the actual sliced pieces.
+  on the actual pieces.
 - **Piece-to-piece alignment notches**, computed from which pieces
   actually share a sewn seam.
 - **Export**: SVG and DXF (`SEWLINE`/`CUTLINE`/`GRAINLINE`/`NOTCHES`/
@@ -47,10 +47,10 @@ put together.
    flat pattern-piece object per island.
 3. Dial in **Material Thickness** and each piece's seam-allowance
    **Offset** as needed.
-4. Optionally: set **Grain Direction** on the Sliced Preview, pick a
-   **fabric color**, tune **Fur Length**, and **Apply Fur Preview** to see
-   it on the model.
-5. Check the **Distortion Preview** for pieces that are stretching past
+4. Optionally: set **Grain Direction** on the model, pick a **fabric
+   color**, tune **Fur Length**, and switch the **3D Preview** to **Fur** to
+   see it.
+5. Switch the **3D Preview** to **Distortion** to check for pieces that are stretching past
    the fabric's realistic limit and may need an extra seam.
 6. **Export Sewing Pattern (SVG)** or **(DXF)**.
 

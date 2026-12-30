@@ -115,7 +115,7 @@ def main():
         piece.grain_direction = (0.0, 0.0, -1.0)
         piece.has_grain_direction = True
 
-    assert bpy.ops.seams_to_fur.refresh_fur_preview() == {"FINISHED"}
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR") == {"FINISHED"}
     dirty = [p.name for p in body.seams_to_fur_pieces if p.flatten_dirty]
     assert not dirty, f"pieces left needing a re-bake after the fur preview: {dirty}"
     # Open on the fur, not a gray solid-shaded mesh.

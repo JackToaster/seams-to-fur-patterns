@@ -1,412 +1,199 @@
-"""In-scene debug previews of the ACTUAL topological cut, built from the
-exact same evaluated+cut pipeline flatten uses (flatten.compute_islands) so
-what the user sees here is the real geometry that gets flattened, not a
-separate approximation. Two views, both placed at the source mesh's own 3D
-position/orientation (like distortion.py's previews):
+"""The 3D preview: every pattern piece as its own object, still in its curved
+shape and in place on the model, made from the same cut that gets flattened.
 
-  - Cut preview (one object): the whole evaluated+triangulated+cut mesh with
-    all islands still joined, but the resolved seam edges marked
-    use_seam=True so the real cut shows as red seam edges in the viewport.
-    Optionally each face is also colored by exact per-piece island
-    membership (used by appearance.sync_piece_colors - no approximate
-    nearest-centroid matching, so it is correct even with a Mirror
-    modifier, where the two mirrored halves are genuinely distinct faces
-    here unlike on the base mesh).
+There is one set of objects per source mesh and several ways to look at it:
 
-  - Sliced preview (one object per piece): each island split into its own
-    separate still-3D (NOT flattened) object, colored by its piece color, so
-    the user can see how the mesh got sliced into pieces before flattening.
+  - COLOR: each piece in its own color, showing how the mesh got divided.
+  - DISTORTION: how much flattening stretches or compresses the surface.
+  - FUR: hair particles following the grain, in the piece's color.
 
-Each is built by a shared refresh/toggle/clear operator trio
-(SEAMS_TO_FUR_OT_refresh_preview/_toggle_preview/_clear_preview, parameterized
-by a `kind` enum) instead of a separate show_*/hide_* pair per kind:
+The objects occupy the same space as the source mesh, so that (and its seam
+tubes) is hidden while the preview is shown.
 
-  - Refresh is the only path that ever re-runs compute_islands (the
-    expensive cut). It's skipped in favor of just re-showing the existing
-    result when the underlying source geometry/seams/modifiers haven't
-    changed since the last refresh (see is_preview_stale) - a genuinely
-    free no-op in that case, not just a relabeled rebuild.
-  - Toggle only ever flips Collection.hide_viewport (confirmed live: this
-    alone hides/shows every object inside a collection, no per-object
-    hide_set needed) - never recomputes, and is only enabled once a
-    refresh has actually cached something (see is_preview_cached).
-  - Clear deletes the cached objects/collection outright (what hide_*
-    used to do unconditionally on every hide).
+Showing a preview never changes the piece list. Until the next flatten,
+parts of the mesh that aren't in it yet are shown in gray.
 """
 
 import bpy
+from bpy.props import EnumProperty, IntProperty
 from bpy.types import Operator
 
-from ..backends import bff
-from ..geometry import island_cache, islands
-from . import flatten as flatten_ops
-from . import links, target
-from .links import (
-    CUT_PREVIEW_COLLECTION_PREFIX,
-    DISTORTION_COLLECTION_PREFIX,
-    PREVIEW_SIGNATURE_PROP,
-    SLICED_COLLECTION_PREFIX,
-)
+from ..geometry.islands import TopologyError
+from . import color, cutting, distortion, fur, links, pieces, target
+from .links import ISLAND_HASH_PROP, PIECE_UUID_PROP, PREVIEW_COLLECTION_PREFIX, PREVIEW_SIGNATURE_PROP
 
-# All three occupy literally the same 3D space as the base mesh (unlike the
-# flattened pattern pieces, which live elsewhere in the scene and never
-# overlap it) - so at most one should ever be visible at once, and the base
-# mesh itself needs to get out of the way too, or nothing under it is
-# clickable/readable.
-SAME_SHAPE_COLLECTION_PREFIXES = (
-    CUT_PREVIEW_COLLECTION_PREFIX,
-    DISTORTION_COLLECTION_PREFIX,
-    SLICED_COLLECTION_PREFIX,
-)
-
-# kind -> (collection prefix, display label). The single source of truth for
-# every operator/helper below that needs to go from "which preview" to
-# "which collection" - and the one place to add a new kind (see
-# appearance.py for the same pattern applied to fur preview).
-PREVIEW_KINDS = {
-    "CUT": (CUT_PREVIEW_COLLECTION_PREFIX, "Cut"),
-    "SLICED": (SLICED_COLLECTION_PREFIX, "Sliced"),
-    "DISTORTION": (DISTORTION_COLLECTION_PREFIX, "Distortion"),
+MODES = {
+    "COLOR": ("Color", "Show each piece in its own color"),
+    "DISTORTION": (
+        "Distortion",
+        "Show how much flattening stretches or compresses each piece. Needs flattened pieces",
+    ),
+    "FUR": ("Fur", "Show fur following each piece's grain direction, length and color"),
 }
+MODE_ITEMS = [(mode, label, description) for mode, (label, description) in MODES.items()]
 
-_PREVIEW_ENUM_ITEMS = [(kind, label, "") for kind, (_prefix, label) in PREVIEW_KINDS.items()]
-
-# PREVIEW_SIGNATURE_PROP, on each preview's own collection, holds the
-# cut-input signature (island_cache.compute_signature) that was current at
-# the moment this preview was last actually (re)built, so a later refresh
-# can tell a real source change apart from "nothing to do".
+_NEUTRAL_MATERIAL = "STF No Data"
+_NEUTRAL_COLOR = (0.35, 0.35, 0.35, 1.0)
 
 
-def _remove_preview_collection(prefix, mesh_obj):
-    coll = get_preview_collection(prefix, mesh_obj)
-    if coll is not None:
-        for obj in list(coll.objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        bpy.data.collections.remove(coll)
+def _collection(mesh_obj):
+    return links.get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
 
 
-def get_preview_collection(prefix, mesh_obj):
-    """The existing collection for this preview kind, or None if a refresh
-    has never (yet) built one - never creates one; that's refresh's job."""
-    return links.get_collection(prefix, mesh_obj)
+def is_built(mesh_obj):
+    return bool(links.preview_objects(mesh_obj))
 
 
-def is_preview_cached(mesh_obj, prefix):
-    """True once a refresh has actually built something for this preview -
-    what gates whether toggle/clear should even be clickable, since there's
-    nothing for either of them to do otherwise."""
-    coll = get_preview_collection(prefix, mesh_obj)
-    return coll is not None and len(coll.objects) > 0
+def is_visible(mesh_obj):
+    return is_built(mesh_obj) and not _collection(mesh_obj).hide_viewport
 
 
-def is_preview_visible(mesh_obj, prefix):
-    coll = get_preview_collection(prefix, mesh_obj)
-    return coll is not None and len(coll.objects) > 0 and not coll.hide_viewport
-
-
-def is_preview_stale(mesh_obj, prefix, signature=None):
-    """True if refreshing this preview right now would be a real recompute
-    - either nothing is cached yet, or the source mesh/modifiers/seam
-    curves/thickness have changed since the signature was last stamped onto
-    this preview's collection (see PREVIEW_SIGNATURE_PROP) - as opposed to
-    a free no-op that just re-shows an already-correct cached result.
-
-    Pass signature (see source_signature) when checking several previews at
-    once: computing it reads the whole mesh."""
-    coll = get_preview_collection(prefix, mesh_obj)
-    if coll is None:
+def is_stale(mesh_obj, signature):
+    """True if the preview doesn't show the cut that signature stands for."""
+    coll = _collection(mesh_obj)
+    if coll is None or coll.get(PREVIEW_SIGNATURE_PROP) != signature:
         return True
-    stored_sig = coll.get(PREVIEW_SIGNATURE_PROP)
-    if not stored_sig:
-        return True
-    return stored_sig != (signature or source_signature(mesh_obj))
+    shown = {obj.get(PIECE_UUID_PROP) for obj in links.preview_objects(mesh_obj)}
+    return shown != {piece.uuid for piece in mesh_obj.seams_to_fur_pieces}
 
 
-def source_signature(mesh_obj):
-    """The current cut-input signature, from data as it stands - unlike
-    flatten.current_signature this updates nothing, so it's safe in draw()."""
-    return island_cache.compute_signature(mesh_obj, links.find_seam_curves(mesh_obj))
+def _set_hidden(obj, hidden):
+    try:
+        obj.hide_set(hidden)
+    except RuntimeError:  # not in the current view layer
+        pass
 
 
-def stamp_signature(mesh_obj, prefix):
-    """Records that this preview now matches the cut that was just made
-    (compute_islands has just stored its signature on the mesh)."""
-    coll = get_preview_collection(prefix, mesh_obj)
-    if coll is not None:
-        coll[PREVIEW_SIGNATURE_PROP] = mesh_obj.seams_to_fur_cut_signature
-
-
-def set_collection_visible(mesh_obj, prefix, visible):
-    """The cheap path: flips Collection.hide_viewport alone (confirmed live
-    that this hides/shows every object inside at once - no per-object
-    hide_set needed) - never recomputes anything, unlike a refresh."""
-    coll = get_preview_collection(prefix, mesh_obj)
+def _set_visible(mesh_obj, visible):
+    coll = _collection(mesh_obj)
     if coll is not None:
         coll.hide_viewport = not visible
+    _set_hidden(mesh_obj, visible)
+    for curve_obj in links.find_seam_curves(mesh_obj):
+        tube_obj = links.tube_for(curve_obj)
+        if tube_obj is not None:
+            _set_hidden(tube_obj, visible)
 
 
-def hide_same_shape_previews(mesh_obj, except_prefix=None):
-    """Hides (not deletes - see clear_preview for that) every same-shape
-    preview (cut/distortion/sliced) other than except_prefix, so showing
-    one never leaves another sitting visible in the exact same 3D space
-    behind/inside it. Whatever was hidden stays cached, so switching back
-    to it is instant."""
-    for prefix in SAME_SHAPE_COLLECTION_PREFIXES:
-        if prefix == except_prefix:
-            continue
-        set_collection_visible(mesh_obj, prefix, False)
-
-
-def any_same_shape_preview_visible(mesh_obj):
-    return any(is_preview_visible(mesh_obj, prefix) for prefix in SAME_SHAPE_COLLECTION_PREFIXES)
-
-
-def set_base_mesh_hidden(mesh_obj, hidden):
-    """Toggles the base mesh's viewport "eye" visibility - the same one
-    Alt+H restores - so a same-shape preview isn't stuck behind/inside the
-    base mesh (and unclickable because of it). Restored automatically once
-    no same-shape preview remains (see the hide_* operators below).
-
-    Also toggles each of the mesh's seam-curve tube displays (the always-
-    show_in_front, beveled indicator tracing each drawn seam - see
-    seam_curve.py) along with it. It stays visible (and, being
-    show_in_front, draws right on top of everything) regardless of which
-    same-shape preview is active - an unrelated overlay that happens to
-    trace the same lines as a piece boundary, so it's worth keeping out of
-    the way while a same-shape preview has the surface to itself. (Not
-    the cause of the pale-ring distortion-preview artifact that turned out
-    to be - see distortion._smooth_distortion_to_vertices - just a
-    separate, real bit of visual clutter worth clearing regardless.)"""
-    try:
-        mesh_obj.hide_set(hidden)
-    except RuntimeError:
-        # Not in the current view layer (e.g. a headless test scene where
-        # the object was created but never became part of any view layer's
-        # visibility state) - fall back to the always-available flag.
-        mesh_obj.hide_viewport = hidden
-
-    from . import seam_curve
-
-    for curve_obj in seam_curve._find_seam_curves_for(mesh_obj):
-        tube_obj = seam_curve._tube_object_for(curve_obj)
-        if tube_obj is None:
-            continue
-        try:
-            tube_obj.hide_set(hidden)
-        except RuntimeError:
-            tube_obj.hide_viewport = hidden
-
-
-def get_or_create_piece_material(piece):
-    """One material per piece, keyed by the piece's stable UUID, colored from
-    piece.color. Shared by every object that represents this piece (base
-    mesh, cut preview, sliced preview, flattened object) so updating the
-    color once here propagates everywhere the material is used."""
-    mat_name = f"STF Piece {piece.uuid[:8]}"
-    mat = bpy.data.materials.get(mat_name)
-    if mat is None:
-        mat = bpy.data.materials.new(mat_name)
-    color = tuple(piece.color)
-    mat.diffuse_color = color
-    if mat.use_nodes:
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
-        if bsdf is not None:
-            bsdf.inputs["Base Color"].default_value = color
-    return mat
-
-
-def _rebuild_piece_material_slots(mesh_data, pieces):
-    """Clear mesh_data's material slots and (re)add one per piece from its
-    color. Returns slot_index_by_piece_id."""
-    while mesh_data.materials:
-        mesh_data.materials.pop()
-    slot_index_by_piece_id = {}
-    for piece in pieces:
-        mesh_data.materials.append(get_or_create_piece_material(piece))
-        slot_index_by_piece_id[piece.piece_id] = len(mesh_data.materials) - 1
-    return slot_index_by_piece_id
-
-
-def build_cut_preview_object(context, mesh_obj, bm, seam_edges, face_island=None):
-    """(Re)build the single cut-preview object for mesh_obj from the cut
-    BMesh: the whole mesh as one object at the source's world transform, with
-    every resolved seam edge marked use_seam=True. If face_island is given,
-    also (re)assigns a per-piece material to each face by *exact* island
-    membership (face indices are preserved 1:1 from bm into the mesh here, so
-    no approximate matching is needed). Returns the object.
-
-    Does not free bm; the caller owns it.
-    """
-    bm.verts.ensure_lookup_table()
-    bm.edges.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-
-    coll = links.get_or_create_collection(context, CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
-    obj_name = f"{mesh_obj.name}.cut"
-    existing = links.preview_object(CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
-    if existing is not None:
-        existing.name = obj_name
-        mesh = existing.data
-        mesh.clear_geometry()
-        while mesh.materials:
-            mesh.materials.pop()
-        obj = existing
-    else:
-        mesh = bpy.data.meshes.new(obj_name)
-        obj = bpy.data.objects.new(obj_name, mesh)
-        coll.objects.link(obj)
-
-    verts = [tuple(v.co) for v in bm.verts]
-    faces = [[v.index for v in f.verts] for f in bm.faces]
-    mesh.from_pydata(verts, [], faces)
-    mesh.update()
-
-    # from_pydata preserves vertex order, so a bm edge's endpoint indices
-    # name the same mesh vertices - match by unordered index pair.
-    seam_pairs = {frozenset((bm.edges[i].verts[0].index, bm.edges[i].verts[1].index)) for i in seam_edges}
-    for edge in mesh.edges:
-        if frozenset(edge.vertices) in seam_pairs:
-            edge.use_seam = True
-
-    if face_island is not None:
-        slot_index_by_piece_id = _rebuild_piece_material_slots(mesh, mesh_obj.seams_to_fur_pieces)
-        # mesh.polygons[i] corresponds to bm.faces[i] (order preserved).
-        for poly in mesh.polygons:
-            island_id = face_island.get(poly.index)
-            if island_id in slot_index_by_piece_id:
-                poly.material_index = slot_index_by_piece_id[island_id]
-
-    mesh.update()
-    obj.matrix_world = mesh_obj.matrix_world.copy()
-    links.tag(obj, mesh_obj)
-    stamp_signature(mesh_obj, CUT_PREVIEW_COLLECTION_PREFIX)
-    return obj
-
-
-def build_sliced_preview_objects(context, mesh_obj, bm, face_island, seam_edges, pieces):
-    """(Re)build one still-3D object per piece: each island's faces split out
-    (islands.split_island_for_flatten - the same split flatten/distortion
-    use, minus the flatten/BFF step) into its own mesh at the source's world
-    transform, colored by the piece's material. Returns the list of objects.
-
-    Does not free bm; the caller owns it.
-    """
-    bm.faces.ensure_lookup_table()
-    coll = links.get_or_create_collection(context, SLICED_COLLECTION_PREFIX, mesh_obj)
-
-    built = []
-    for piece in pieces:
-        island_face_indices = [i for i, isl in face_island.items() if isl == piece.piece_id]
-        if not island_face_indices:
-            continue
-        verts_list, faces_local = islands.split_island_for_flatten(bm, island_face_indices, seam_edges)
-
-        obj_name = f"{mesh_obj.name}.{piece.name}.sliced"
-        existing = links.sliced_object(mesh_obj, piece)
-        if existing is not None:
-            existing.name = obj_name
-            mesh = existing.data
-            mesh.clear_geometry()
-            while mesh.materials:
-                mesh.materials.pop()
-            obj = existing
-        else:
-            mesh = bpy.data.meshes.new(obj_name)
-            obj = bpy.data.objects.new(obj_name, mesh)
+def _build_pieces(context, mesh_obj, cut):
+    """Brings the piece objects in line with cut. Objects whose shape hasn't
+    changed are left as they are, along with any fur on them."""
+    coll = links.get_or_create_collection(context, PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    by_uuid = {piece.uuid: piece for piece in mesh_obj.seams_to_fur_pieces}
+    current, reshaped = set(), []
+    for island, piece_uuid in zip(cut.islands, pieces.match_islands(mesh_obj, cut)):
+        piece = by_uuid.get(piece_uuid)
+        name = f"{mesh_obj.name}.{piece.name if piece is not None else 'New'}.sliced"  # what scripts look for
+        obj = links.preview_object(mesh_obj, piece) if piece is not None else None
+        if obj is None:
+            obj = bpy.data.objects.new(name, bpy.data.meshes.new(name))
             coll.objects.link(obj)
-
-        mesh.from_pydata(verts_list, [], faces_local)
-        mesh.update()
-        mesh.materials.append(get_or_create_piece_material(piece))
-
-        obj.matrix_world = mesh_obj.matrix_world.copy()
-        links.tag(obj, mesh_obj, piece)
-        built.append(obj)
-    stamp_signature(mesh_obj, SLICED_COLLECTION_PREFIX)
-    return built
-
-
-def _rebuild_cut(context, mesh_obj):
-    bm, face_island, seam_edges, _count = flatten_ops.compute_islands(context, mesh_obj)
-    build_cut_preview_object(context, mesh_obj, bm, seam_edges, face_island)
-    bm.free()
-    return []
-
-
-def _rebuild_sliced(context, mesh_obj):
-    bm, face_island, seam_edges, _count = flatten_ops.compute_islands(context, mesh_obj)
-    build_sliced_preview_objects(context, mesh_obj, bm, face_island, seam_edges, mesh_obj.seams_to_fur_pieces)
-    bm.free()
-    return []
+            links.tag(obj, mesh_obj, piece)
+        obj.name = name
+        current.add(obj)
+        if obj.get(ISLAND_HASH_PROP) == island.hash:
+            continue
+        verts, faces = cut.local_geometry(island)
+        obj.data.clear_geometry()
+        obj.data.from_pydata(verts, [], faces)
+        obj.data.update()
+        obj[ISLAND_HASH_PROP] = island.hash
+        if piece is not None:
+            reshaped.append(piece)
+    for obj in links.preview_objects(mesh_obj):
+        if obj not in current:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    coll[PREVIEW_SIGNATURE_PROP] = cut.signature
+    return reshaped
 
 
-def _rebuild_distortion(context, mesh_obj):
-    from . import distortion
-
-    return distortion._compute_distortion_pieces(context, mesh_obj)
-
-
-# kind -> (context, mesh_obj) -> list[str] errors. The actual expensive
-# rebuild for each preview kind - only ever called from refresh_preview, and
-# only when is_preview_stale says the last cached result is out of date.
-_REBUILD_FUNCS = {
-    "CUT": _rebuild_cut,
-    "SLICED": _rebuild_sliced,
-    "DISTORTION": _rebuild_distortion,
-}
+def _neutral_material():
+    material = bpy.data.materials.get(_NEUTRAL_MATERIAL)
+    if material is None:
+        material = bpy.data.materials.new(_NEUTRAL_MATERIAL)
+        material.diffuse_color = _NEUTRAL_COLOR
+    return material
 
 
-def _show_preview(context, mesh_obj, prefix):
-    set_collection_visible(mesh_obj, prefix, True)
-    hide_same_shape_previews(mesh_obj, except_prefix=prefix)
-    set_base_mesh_hidden(mesh_obj, True)
+def _apply_materials(mesh_obj, mode):
+    """Gives every piece object the material for mode. Returns the names of
+    the pieces there was nothing to show for."""
+    by_uuid = {piece.uuid: piece for piece in mesh_obj.seams_to_fur_pieces}
+    missing = []
+    for obj in links.preview_objects(mesh_obj):
+        piece = by_uuid.get(obj.get(PIECE_UUID_PROP))
+        if piece is None:
+            material = _neutral_material()
+        elif mode != "DISTORTION":
+            material = color.get_or_create_piece_material(piece)
+        elif distortion.write_attribute(mesh_obj, piece, obj):
+            material = distortion.get_or_create_material()
+        else:
+            material = _neutral_material()
+            missing.append(piece.name)
+        # Slot 0 is the surface. Fur has a slot of its own.
+        if obj.data.materials:
+            obj.data.materials[0] = material
+        else:
+            obj.data.materials.append(material)
+    return missing
 
 
-def ensure_preview_fresh(context, mesh_obj, kind):
-    """Rebuilds this preview's cached objects if stale or missing at all -
-    the pure recompute half of SEAMS_TO_FUR_OT_refresh_preview.execute(),
-    without the show/hide/report side effects, so other code that
-    depends on one of these previews being genuinely up to date (not just
-    "an object with the expected name happens to exist") can reuse the
-    exact same staleness check instead of a separate, weaker one of its
-    own drifting out of sync.
+def show_pieces(context, mesh_obj, mode=None, fur_density=None):
+    """Shows the preview, bringing it up to date first. Without a mode it
+    stays in the one it's in. Returns a list of warnings. Raises
+    TopologyError if the mesh can't be cut."""
+    warnings, reshaped = [], []
+    if not is_built(mesh_obj) or is_stale(mesh_obj, cutting.current_signature(context, mesh_obj)):
+        cut = cutting.get_cut(context, mesh_obj)
+        if not mesh_obj.seams_to_fur_pieces:
+            pieces.sync(mesh_obj, cut)  # nothing to lose yet
+        links.ensure_own_identity(mesh_obj)
+        reshaped = _build_pieces(context, mesh_obj, cut)
+        new = sum(PIECE_UUID_PROP not in obj for obj in links.preview_objects(mesh_obj))
+        if new:
+            warnings.append(f"{new} new piece(s) shown in gray - run Flatten All to add them to the list")
+    for obj in links.preview_objects(mesh_obj):
+        obj.matrix_world = mesh_obj.matrix_world
 
-    This split exists because appearance.py's _ensure_sliced_preview (the
-    fur/grain-direction machinery's own "make sure a Sliced Preview
-    object exists per piece" helper) used to only check object existence
-    by name, never whether the cut itself had changed since that object
-    was built - confirmed live, the hard way: after editing a seam curve,
-    fur applied via that existence-only check kept rendering on the
-    stale, pre-edit shape for every piece the edit hadn't happened to
-    leave untouched, while a piece whose shape genuinely didn't change
-    still looked fine - "fur broken on all but two pieces" from the
-    outside, not an obvious cache-staleness bug. Both now share this one
-    signature-based check (see is_preview_stale) instead of two
-    divergent implementations.
-
-    Returns the list of errors _REBUILD_FUNCS[kind] produced (empty if
-    nothing needed rebuilding)."""
-    prefix, _label = PREVIEW_KINDS[kind]
-    if is_preview_cached(mesh_obj, prefix) and not is_preview_stale(mesh_obj, prefix):
-        return []
-
-    try:
-        return _REBUILD_FUNCS[kind](context, mesh_obj)
-    except (bff.BFFError, islands.TopologyError) as exc:
-        return [str(exc)]
+    apply_fur = mode == "FUR"
+    if mode is not None:
+        mesh_obj.seams_to_fur_preview_mode = mode
+    mode = mesh_obj.seams_to_fur_preview_mode
+    missing = _apply_materials(mesh_obj, mode)
+    if missing:
+        warnings.append(f"No distortion for {', '.join(missing)} - run Flatten All first")
+    _set_visible(mesh_obj, True)
+    # Before touching the fur, which is measured as Blender evaluates it.
+    fur.set_visible(mesh_obj, mode == "FUR")
+    if apply_fur:
+        fur.apply(context, mesh_obj, fur_density)
+    elif mode == "FUR":
+        for piece in reshaped:  # rebuilding wiped what the fur grows by
+            fur.refresh_piece_fur_full(context, mesh_obj, piece)
+    return warnings
 
 
-class SEAMS_TO_FUR_OT_refresh_preview(Operator):
-    """(Re)build this preview from the current mesh/seams and show it. A
-    real recompute unless the source geometry/seams haven't changed since
-    the last refresh, in which case this is a free no-op that just re-shows
-    the still-valid cached result"""
+def refresh_after_flatten(context, mesh_obj):
+    """Brings a preview that's on screen in line with the pieces that were
+    just flattened. Not if the mesh changed again meanwhile: that would take
+    another cut, so it's left for the user to ask for."""
+    if is_visible(mesh_obj) and cutting.current_signature(context, mesh_obj) == mesh_obj.seams_to_fur_cut_signature:
+        show_pieces(context, mesh_obj)
 
-    bl_idname = "seams_to_fur.refresh_preview"
-    bl_label = "Refresh Preview"
+
+class SEAMS_TO_FUR_OT_show_preview(Operator):
+    """Show the pattern pieces in 3D, in place of the mesh. Cuts the mesh
+    again only if it or its seams changed"""
+
+    bl_idname = "seams_to_fur.show_preview"
+    bl_label = "Show 3D Preview"
     bl_options = {"REGISTER", "UNDO"}
 
-    kind: bpy.props.EnumProperty(items=_PREVIEW_ENUM_ITEMS)
+    mode: EnumProperty(name="Mode", items=MODE_ITEMS)
+    fur_density: IntProperty(
+        name="Fur Density", description="Number of hairs over the whole mesh", default=4000, min=10, soft_max=40000
+    )
 
     @classmethod
     def poll(cls, context):
@@ -414,110 +201,63 @@ class SEAMS_TO_FUR_OT_refresh_preview(Operator):
 
     @classmethod
     def description(cls, context, properties):
-        mesh_obj = target.resolve_mesh_obj(context)
-        if mesh_obj is None:
-            return None
-        prefix, label = PREVIEW_KINDS[properties.kind]
-        if is_preview_cached(mesh_obj, prefix) and not is_preview_stale(mesh_obj, prefix):
-            return f"{label} preview is already up to date - just re-shows the cached result, no recompute"
-        return f"Recompute the {label} preview from the current mesh/seams - re-cuts the mesh, can take a while"
+        return MODES[properties.mode][1]
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        prefix, label = PREVIEW_KINDS[self.kind]
-
-        was_fresh = is_preview_cached(mesh_obj, prefix) and not is_preview_stale(mesh_obj, prefix)
-        errors = ensure_preview_fresh(context, mesh_obj, self.kind)
-
-        if not is_preview_cached(mesh_obj, prefix):
-            # Nothing to show, so don't hide the base mesh for it.
-            self.report({"ERROR"}, "; ".join(errors) or f"Nothing to show in the {label} preview")
+        try:
+            warnings = show_pieces(context, mesh_obj, self.mode, self.fur_density)
+        except TopologyError as exc:
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        if errors:
-            self.report({"WARNING"}, "; ".join(errors))
-        _show_preview(context, mesh_obj, prefix)
-        if was_fresh:
-            self.report({"INFO"}, f"{label} preview already up to date")
-        else:
-            self.report({"INFO"}, f"{label} preview refreshed for '{mesh_obj.name}'")
+        for warning in warnings:
+            self.report({"WARNING"}, warning)
+        if self.mode == "FUR":
+            self.report({"INFO"}, "Fur applied - switch to Material Preview/Rendered shading to see strands")
         return {"FINISHED"}
 
 
 class SEAMS_TO_FUR_OT_toggle_preview(Operator):
-    """Show/hide an already-refreshed preview - never recomputes anything,
-    only available once a refresh has actually cached something"""
+    """Switch between the 3D preview and the mesh, without updating anything"""
 
     bl_idname = "seams_to_fur.toggle_preview"
-    bl_label = "Toggle Preview"
+    bl_label = "Toggle 3D Preview"
     bl_options = {"REGISTER", "UNDO"}
-
-    kind: bpy.props.EnumProperty(items=_PREVIEW_ENUM_ITEMS)
 
     @classmethod
     def poll(cls, context):
-        return target.resolve_mesh_obj(context) is not None
-
-    @classmethod
-    def description(cls, context, properties):
         mesh_obj = target.resolve_mesh_obj(context)
-        if mesh_obj is None:
-            return None
-        prefix, label = PREVIEW_KINDS[properties.kind]
-        if not is_preview_cached(mesh_obj, prefix):
-            return f"No {label} preview built yet - use Refresh first"
-        return f"Hide the {label} preview" if is_preview_visible(mesh_obj, prefix) else f"Show the {label} preview"
+        return mesh_obj is not None and is_built(mesh_obj)
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        prefix, label = PREVIEW_KINDS[self.kind]
-
-        if not is_preview_cached(mesh_obj, prefix):
-            self.report({"WARNING"}, f"{label} preview hasn't been built yet - use Refresh first")
-            return {"CANCELLED"}
-
-        if is_preview_visible(mesh_obj, prefix):
-            set_collection_visible(mesh_obj, prefix, False)
-            if not any_same_shape_preview_visible(mesh_obj):
-                set_base_mesh_hidden(mesh_obj, False)
-        else:
-            _show_preview(context, mesh_obj, prefix)
+        _set_visible(mesh_obj, not is_visible(mesh_obj))
         return {"FINISHED"}
 
 
 class SEAMS_TO_FUR_OT_clear_preview(Operator):
-    """Delete this preview's cached objects outright"""
+    """Delete the 3D preview, including its fur"""
 
     bl_idname = "seams_to_fur.clear_preview"
-    bl_label = "Clear Preview"
+    bl_label = "Clear 3D Preview"
     bl_options = {"REGISTER", "UNDO"}
-
-    kind: bpy.props.EnumProperty(items=_PREVIEW_ENUM_ITEMS)
 
     @classmethod
     def poll(cls, context):
-        return target.resolve_mesh_obj(context) is not None
-
-    @classmethod
-    def description(cls, context, properties):
         mesh_obj = target.resolve_mesh_obj(context)
-        if mesh_obj is None:
-            return None
-        prefix, label = PREVIEW_KINDS[properties.kind]
-        if not is_preview_cached(mesh_obj, prefix):
-            return f"No {label} preview to clear"
-        return f"Delete the cached {label} preview objects"
+        return mesh_obj is not None and is_built(mesh_obj)
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        prefix, _label = PREVIEW_KINDS[self.kind]
-        _remove_preview_collection(prefix, mesh_obj)
-        if not any_same_shape_preview_visible(mesh_obj):
-            set_base_mesh_hidden(mesh_obj, False)
+        _set_visible(mesh_obj, False)
+        links.remove_preview(mesh_obj)
+        if target.view_layer_active(context) is None:
+            context.view_layer.objects.active = mesh_obj
         return {"FINISHED"}
 
 
 _classes = (
-    SEAMS_TO_FUR_OT_refresh_preview,
+    SEAMS_TO_FUR_OT_show_preview,
     SEAMS_TO_FUR_OT_toggle_preview,
     SEAMS_TO_FUR_OT_clear_preview,
 )

@@ -38,18 +38,15 @@ TUBE_SUFFIX = ".tube"
 GRAIN_ARROW_COLLECTION = "STF Grain Directions"
 
 PATTERN_COLLECTION_PREFIX = "STF Pattern — "
-CUT_PREVIEW_COLLECTION_PREFIX = "STF Cut — "
-SLICED_COLLECTION_PREFIX = "STF Sliced — "
-DISTORTION_COLLECTION_PREFIX = "STF Distortion — "
-_MESH_COLLECTION_PREFIXES = (
-    PATTERN_COLLECTION_PREFIX,
-    CUT_PREVIEW_COLLECTION_PREFIX,
-    SLICED_COLLECTION_PREFIX,
-    DISTORTION_COLLECTION_PREFIX,
-)
+PREVIEW_COLLECTION_PREFIX = "STF Sliced — "
+_MESH_COLLECTION_PREFIXES = (PATTERN_COLLECTION_PREFIX, PREVIEW_COLLECTION_PREFIX)
+# Previews that used to be sets of objects of their own.
+_RETIRED_COLLECTION_PREFIXES = ("STF Cut — ", "STF Distortion — ")
 
-# The cut-input signature a preview collection was last built from.
+# On a preview collection: the signature of the cut it shows.
 PREVIEW_SIGNATURE_PROP = "seams_to_fur_preview_signature"
+# On a 3D piece object: the hash of the island it shows.
+ISLAND_HASH_PROP = "seams_to_fur_island_hash"
 
 ARROW_CURVED = "GRAIN_ARROW"
 ARROW_FLAT = "FLAT_GRAIN_ARROW"
@@ -125,22 +122,32 @@ def tag(obj, mesh_obj, piece=None):
         obj[PIECE_UUID_PROP] = piece.uuid
 
 
-def preview_object(prefix, mesh_obj, piece=None):
-    """The preview object in this mesh's prefix collection - for one piece,
-    or the only one there is for a whole-mesh preview."""
-    coll = get_collection(prefix, mesh_obj)
+def preview_objects(mesh_obj):
+    """All of the mesh's 3D piece objects."""
+    coll = get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
     if coll is None:
-        return None
-    for obj in coll.objects:
-        if obj.type != "MESH" or _linked(obj, SOURCE_PROP) != mesh_obj:
-            continue
-        if piece is None or obj.get(PIECE_UUID_PROP) == piece.uuid:
-            return obj
-    return None
+        return []
+    return [obj for obj in coll.objects if obj.type == "MESH" and _linked(obj, SOURCE_PROP) == mesh_obj]
 
 
-def sliced_object(mesh_obj, piece):
-    return preview_object(SLICED_COLLECTION_PREFIX, mesh_obj, piece)
+def preview_object(mesh_obj, piece):
+    """piece's 3D object, if the preview has been built."""
+    return next((obj for obj in preview_objects(mesh_obj) if obj.get(PIECE_UUID_PROP) == piece.uuid), None)
+
+
+def remove_preview(mesh_obj):
+    coll = get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    if coll is not None:
+        _remove_collection(coll, mesh_obj)
+
+
+def _remove_collection(coll, mesh_obj):
+    """Deletes a preview collection and the objects this add-on put in it."""
+    for obj in list(coll.objects):
+        if _linked(obj, SOURCE_PROP) == mesh_obj:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    if not coll.objects and not coll.children:
+        bpy.data.collections.remove(coll)
 
 
 # --- Flattened pieces --------------------------------------------------------
@@ -204,8 +211,10 @@ def remove_orphans(mesh_obj, flat_objects_before):
     current = {p.uuid for p in mesh_obj.seams_to_fur_pieces}
     doomed = [o for uuid, objs in flat_objects_before.items() if uuid not in current for o in objs]
 
-    colls = [get_collection(p, mesh_obj) for p in (SLICED_COLLECTION_PREFIX, DISTORTION_COLLECTION_PREFIX)]
-    colls.append(bpy.data.collections.get(GRAIN_ARROW_COLLECTION))
+    colls = [
+        get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj),
+        bpy.data.collections.get(GRAIN_ARROW_COLLECTION),
+    ]
     for coll in colls:
         if coll is None:
             continue
@@ -246,17 +255,13 @@ def ensure_own_identity(mesh_obj):
         piece.uuid = new_uuid[old] = str(uuid_mod.uuid4())
         piece.flat_object, piece.cut_line = flat_obj, cut_obj
         piece.flattened_object = piece.cut_line_object = ""
-        if flat_obj is None:
-            piece.flatten_dirty = True
-            piece.baked_island_hash = ""
-        else:
+        if flat_obj is not None:
             flat_obj[PIECE_UUID_PROP] = piece.uuid
 
-    colls = [get_collection(p, mesh_obj) for p in _MESH_COLLECTION_PREFIXES[1:]]
-    for coll in colls:
-        if coll is not None and PREVIEW_SIGNATURE_PROP in coll:
-            del coll[PREVIEW_SIGNATURE_PROP]  # its materials belong to the other mesh
-    for coll in colls + [bpy.data.collections.get(GRAIN_ARROW_COLLECTION)]:
+    preview = get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    if preview is not None and PREVIEW_SIGNATURE_PROP in preview:
+        del preview[PREVIEW_SIGNATURE_PROP]  # its materials belong to the other mesh
+    for coll in (preview, bpy.data.collections.get(GRAIN_ARROW_COLLECTION)):
         for obj in coll.objects if coll is not None else ():
             if _linked(obj, SOURCE_PROP) == mesh_obj and obj.get(PIECE_UUID_PROP) in new_uuid:
                 obj[PIECE_UUID_PROP] = new_uuid[obj[PIECE_UUID_PROP]]
@@ -290,6 +295,7 @@ def migrate():
             if coll is not None and KIND_PROP not in coll:
                 coll[KIND_PROP] = prefix
                 coll[SOURCE_PROP] = mesh_obj
+        _remove_retired_previews(mesh_obj)
         for piece in mesh_obj.seams_to_fur_pieces:
             if piece.flat_object is None and piece.flattened_object:
                 piece.flat_object = objects.get(piece.flattened_object)
@@ -305,6 +311,24 @@ def migrate():
                 if arrow is not None and KIND_PROP not in arrow:
                     arrow[KIND_PROP] = kind
                     tag(arrow, mesh_obj, piece)
+
+
+def _remove_retired_previews(mesh_obj):
+    retired = [
+        coll
+        for coll in bpy.data.collections
+        if (coll.get(KIND_PROP) in _RETIRED_COLLECTION_PREFIXES and coll.get(SOURCE_PROP) == mesh_obj)
+        or (KIND_PROP not in coll and coll.name in {f"{p}{mesh_obj.name}" for p in _RETIRED_COLLECTION_PREFIXES})
+    ]
+    if any(not coll.hide_viewport and coll.objects for coll in retired):
+        # The mesh and its seams were hidden to make room for it.
+        for obj in (mesh_obj, *(tube_for(curve_obj) for curve_obj in find_seam_curves(mesh_obj))):
+            for scene in bpy.data.scenes if obj is not None else ():
+                for view_layer in scene.view_layers:
+                    if obj.name in view_layer.objects:
+                        obj.hide_set(False, view_layer=view_layer)
+    for coll in retired:
+        _remove_collection(coll, mesh_obj)
 
 
 @persistent

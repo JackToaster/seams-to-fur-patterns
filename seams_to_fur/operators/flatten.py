@@ -2,7 +2,6 @@ import concurrent.futures
 import math
 import traceback
 
-import bmesh
 import bpy
 from bpy.types import Operator
 from mathutils import Matrix, Vector
@@ -10,15 +9,13 @@ from mathutils import Matrix, Vector
 from ..backends import bff
 from ..geometry import (
     boundary,
-    curve_display,
-    island_cache,
     islands,
     layout,
     polygon_offset,
 )
-from . import links, target
+from ..geometry.flat_map import ORIGINAL_POSITION
+from . import cutting, links, pieces, preview, target
 from .links import PATTERN_COLLECTION_PREFIX
-from .links import find_seam_curves as _find_seam_curves_for
 
 
 def _addon_dir():
@@ -52,43 +49,6 @@ def _polygon_area_2d(points):
     return abs(area) / 2.0
 
 
-def _unit_scale(context):
-    """Meters per scene unit."""
-    return context.scene.unit_settings.scale_length or 1.0
-
-
-def _scale_matrix(mesh_obj):
-    """The part of mesh_obj's world transform that changes its shape (scale,
-    and any shear inherited from a parent) as a 3x3 matrix, or None if
-    there is none. Everything is cut and stored in the mesh's local space;
-    this is what turns local coordinates into real-world size wherever that
-    matters - flattening, material thickness, areas.
-
-    Rotation is left out so that rotating an object doesn't change its
-    pattern."""
-    matrix = mesh_obj.matrix_world
-    _loc, rotation, _scale = matrix.decompose()
-    scale = rotation.to_matrix().transposed() @ matrix.to_3x3()
-    if all(abs(scale[i][j] - (i == j)) < 1e-5 for i in range(3) for j in range(3)):
-        return None
-    if abs(scale.determinant()) < 1e-12:
-        raise islands.TopologyError(f"'{mesh_obj.name}' has a scale of zero on some axis")
-    # Rounded so float noise from the rotation can't mark pieces dirty.
-    return Matrix([[round(value, 6) for value in row] for row in scale])
-
-
-def _real_size_geometry(verts, faces, scale):
-    """An island's geometry at real-world size, ready to flatten. A negative
-    scale mirrors the shape without reversing its faces, so they're reversed
-    here - otherwise the piece would come out seen from the inside."""
-    if scale is None:
-        return verts, faces
-    verts = [tuple(scale @ Vector(v)) for v in verts]
-    if scale.determinant() < 0.0:
-        faces = [list(reversed(f)) for f in faces]
-    return verts, faces
-
-
 def _center_of(points):
     return (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
 
@@ -115,7 +75,8 @@ def _build_or_update_flat_object(context, mesh_obj, piece, verts2d, faces, orig_
     orig_verts_3d, if given (same length/order as verts2d - the caller is
     responsible for reconciling this against BFF's own vertex numbering,
     which does NOT always match its input 1:1 - see _flatten_run_one), is
-    stamped onto the flat mesh as a per-vertex "seams_to_fur_orig_co" attribute: the point's
+    stamped onto the flat mesh as a per-vertex ORIGINAL_POSITION
+    attribute: the point's
     original pre-flatten position (mesh_obj's local space, pre-cut/curved
     surface). It's what maps grain directions, notches and fur between the
     curved and the flat piece."""
@@ -142,11 +103,11 @@ def _build_or_update_flat_object(context, mesh_obj, piece, verts2d, faces, orig_
     flat_mesh.update()
 
     if orig_verts_3d is not None and len(orig_verts_3d) == len(centered):
-        attr = flat_mesh.attributes.get("seams_to_fur_orig_co")
+        attr = flat_mesh.attributes.get(ORIGINAL_POSITION)
         if attr is None or attr.domain != "POINT" or attr.data_type != "FLOAT_VECTOR":
             if attr is not None:
                 flat_mesh.attributes.remove(attr)
-            attr = flat_mesh.attributes.new("seams_to_fur_orig_co", "FLOAT_VECTOR", "POINT")
+            attr = flat_mesh.attributes.new(ORIGINAL_POSITION, "FLOAT_VECTOR", "POINT")
         attr.data.foreach_set("vector", [c for co in orig_verts_3d for c in co])
 
     links.tag(flat_obj, mesh_obj, piece)
@@ -170,7 +131,7 @@ def _update_cut_line(context, mesh_obj, piece, flat_obj, boundary_loop_2d):
         _remove_cut_line(mesh_obj, piece)
         return
 
-    offset_units = piece.offset_mm / 1000.0 / _unit_scale(context)
+    offset_units = piece.offset_mm / 1000.0 / cutting.unit_scale(context)
     try:
         offset_points = polygon_offset.offset_polygon(boundary_loop_2d, offset_units)
     except polygon_offset.OffsetError as exc:
@@ -212,222 +173,60 @@ def refresh_cut_line(context, mesh_obj, piece):
     except (RuntimeError, boundary.BoundaryError) as exc:
         piece.error_message = str(exc)
     else:
-        # A piece that isn't dirty flattened fine, so the only thing its
+        # A piece that isn't outdated flattened fine, so the only thing its
         # error can have been about is an allowance that didn't fit.
-        if not piece.flatten_dirty:
+        if not pieces.is_outdated(mesh_obj, piece):
             piece.error_message = ""
 
 
-def _evaluated_bmesh(context, mesh_obj):
-    """Builds a BMesh from the object's fully evaluated (post-modifier)
-    mesh, so e.g. a Subdivision Surface modifier's smoothed result gets
-    flattened rather than the low-poly base cage. If seams_to_fur_thickness_mm is
-    set, the surface is shelled outward along its normals by that amount
-    first, so the flattened pattern accounts for material thickness (e.g.
-    foam) instead of just the bare mesh surface."""
-    depsgraph = context.evaluated_depsgraph_get()
-    eval_obj = mesh_obj.evaluated_get(depsgraph)
-    eval_mesh = eval_obj.to_mesh()
-
-    bm = bmesh.new()
-    bm.from_mesh(eval_mesh)
-    bm.verts.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-
-    eval_obj.to_mesh_clear()
-
-    # Triangulate up front: geometry.mesh_cut's face-walking cut assumes
-    # each face is planar (it projects points into a 2D basis derived from
-    # the face's own normal+one vertex) to test path/edge crossings - a
-    # generative modifier stack (Subdivision Surface, geometry nodes) can
-    # leave genuinely non-planar n-gons, where that 2D projection doesn't
-    # faithfully represent the face's real shape and can miss a crossing
-    # that's geometrically really there (confirmed on a real mesh: several
-    # percent of seam segments silently failed to find any exit on such
-    # faces). Triangles are always exactly planar, removing the ambiguity
-    # at the source rather than working around it in the cutter.
-    bmesh.ops.triangulate(bm, faces=bm.faces[:])
-    bm.faces.ensure_lookup_table()
-
-    thickness_mm = getattr(mesh_obj, "seams_to_fur_thickness_mm", 0.0)
-    if thickness_mm:
-        thickness_units = thickness_mm / 1000.0 / _unit_scale(context)
-        # Offset at real-world size, so the thickness is the same all over
-        # even if the object is scaled unevenly.
-        scale = _scale_matrix(mesh_obj)
-        if scale is not None:
-            for v in bm.verts:
-                v.co = scale @ v.co
-            if scale.determinant() < 0.0:
-                thickness_units = -thickness_units  # its normals now point inward
-        bm.normal_update()
-        offsets = [v.normal * thickness_units for v in bm.verts]
-        for v, offset in zip(bm.verts, offsets):
-            v.co += offset
-        if scale is not None:
-            to_local = scale.inverted()
-            for v in bm.verts:
-                v.co = to_local @ v.co
-            bm.normal_update()
-
-    return bm
-
-
-def _active_piece_uuid(mesh_obj):
-    index = mesh_obj.seams_to_fur_active_piece_index
-    pieces = mesh_obj.seams_to_fur_pieces
-    return pieces[index].uuid if 0 <= index < len(pieces) else None
-
-
-def current_signature(context, mesh_obj, seam_curves=None):
-    """island_cache.compute_signature with everything it reads brought up to
-    date first: transforms set by a script, and edits still in Edit Mode."""
-    if seam_curves is None:
-        seam_curves = _find_seam_curves_for(mesh_obj)
-    for obj in (mesh_obj, *seam_curves):
-        if obj.mode == "EDIT":
-            obj.update_from_editmode()
-    context.view_layer.update()
-    return island_cache.compute_signature(mesh_obj, seam_curves)
-
-
-def compute_islands(context, mesh_obj, seam_curves=None):
-    """Run the full expensive pipeline - build the evaluated+triangulated
-    BMesh, resolve every seam curve into a real mesh cut, flood-fill into
-    islands (folding away sliver islands), and reconcile
-    mesh_obj.seams_to_fur_pieces with the islands found - returning ``(bm,
-    face_island, seam_edges, island_count)``.
-
-    Shared verbatim by flatten, distortion, and (on an island_cache miss)
-    the color sync/preview operators, so all of them derive island
-    membership identically - the numbering in face_island is what
-    sync_piece_settings turns into piece_id, so it must not diverge between
-    callers.
-
-    Returns:
-      - bm: the cut BMesh - the caller OWNS it and must bm.free() it.
-      - face_island: dict face_index -> island_id (== piece_id).
-      - seam_edges: set of bm edge indices marking the resolved cut.
-      - island_count: number of islands (pieces).
-    """
-    links.migrate()
-    links.ensure_own_identity(mesh_obj)
-    if seam_curves is None:
-        seam_curves = _find_seam_curves_for(mesh_obj)
-    signature = current_signature(context, mesh_obj, seam_curves)
-    scale = _scale_matrix(mesh_obj)
-
-    bm = _evaluated_bmesh(context, mesh_obj)
-
-    # resolve_curve_seam_edges returns actual BMEdge objects (not indices -
-    # those go stale the moment anything else touches bm, and this function
-    # calls it once per curve, mutating bm each time). BMEdge references
-    # themselves stay valid handles across those later mutations even
-    # though their .index does; ensure_lookup_table() + is_valid right
-    # before use (below) is all that's needed to read a trustworthy .index
-    # once every curve is done.
-    seam_edge_objs = set()
-    for curve_obj in seam_curves:
-        seam_edge_objs |= islands.resolve_curve_seam_edges(bm, curve_obj, mesh_obj)
-
-    bm.edges.ensure_lookup_table()
-    seam_edges = {e.index for e in seam_edge_objs if e.is_valid}
-
-    face_island, island_count = islands.isolate_islands(bm, seam_edges)
-    if seam_curves:
-        # Bodge for the thin sliver islands ribbon-based bisection can
-        # occasionally leave on strongly curved surfaces (see
-        # geometry.mesh_cut) - fold anything implausibly small back into
-        # its real neighbor rather than treating it as its own piece.
-        segment_length = curve_display.segment_length_for(mesh_obj)
-        min_area = (segment_length * 0.25) ** 2
-        seam_edges = islands.merge_small_islands(bm, face_island, seam_edges, min_area, scale)
-        island_count = len(set(face_island.values()))
-
-    active_uuid = _active_piece_uuid(mesh_obj)
-    flat_objects_before = links.owned_flat_objects(mesh_obj)
-    islands.sync_piece_settings(mesh_obj, bm, face_island, island_count, scale)
-    islands.populate_seam_partners(mesh_obj, bm, face_island, seam_edges)
-    links.remove_orphans(mesh_obj, flat_objects_before)
-    mesh_obj.seams_to_fur_cut_signature = signature
-    # Pieces are renumbered by the sync; keep the same one selected.
-    for i, piece in enumerate(mesh_obj.seams_to_fur_pieces):
-        if piece.uuid == active_uuid:
-            mesh_obj.seams_to_fur_active_piece_index = i
-
-    return bm, face_island, seam_edges, island_count
-
-
 def _flatten_prepare(context, mesh_obj, piece_uuids):
-    """Stage 1 (must run on the main thread - builds/reads a live bmesh):
-    the cut/flood-fill, plus per-piece topology validation and island
-    splitting down to plain vertex/face lists. Flattens every dirty piece,
-    or exactly the pieces in piece_uuids if given. Returns a state dict to
-    hand to _flatten_run_one (stage 2, safe to run on a background
-    thread per piece - see that function) and then _flatten_finish
-    (stage 3, main thread again).
+    """Stage 1 (main thread): the cut, the piece list, and each piece's
+    geometry as plain vertex/face lists. Takes every outdated piece, or
+    exactly the pieces in piece_uuids if given. Returns a state dict for
+    _flatten_run_one (stage 2, safe to run on a background thread per piece)
+    and then _flatten_finish (stage 3, main thread again).
 
     Raises bff.BFFError if the BFF binary is missing and
     islands.TopologyError if the seams can't be cut at all."""
     # First, so a missing binary doesn't cost a full cut to find out.
     binary_path = bff.find_binary(_addon_dir())
+    cut = cutting.get_cut(context, mesh_obj)
+    pieces.sync(mesh_obj, cut)
 
-    # Pieces are given by UUID because this renumbers them.
-    seam_curves = _find_seam_curves_for(mesh_obj)
-    bm, face_island, seam_edges, island_count = compute_islands(context, mesh_obj, seam_curves)
-
-    # Feed the appearance-side cache: after a bake, coloring by piece needs
-    # exactly this mapping and shouldn't re-cut to get it.
-    island_cache.store_from_islands(mesh_obj, seam_curves, bm, face_island)
-
-    scale = _scale_matrix(mesh_obj)
     errors = []
-    pending = []  # (piece_uuid, piece_name, verts_list, faces_local)
-    island_hashes = {}
-
+    pending = []  # (piece_uuid, piece_name, verts, faces)
     if piece_uuids is not None and not piece_uuids <= {p.uuid for p in mesh_obj.seams_to_fur_pieces}:
         errors.append("The selected piece no longer exists since the seams changed - select a piece and try again")
 
     for piece in mesh_obj.seams_to_fur_pieces:
-        if piece_uuids is not None and piece.uuid not in piece_uuids:
+        if piece.uuid not in piece_uuids if piece_uuids is not None else not pieces.is_outdated(mesh_obj, piece):
             continue
-        if not piece.flatten_dirty and piece_uuids is None:
-            continue
-
         piece.error_message = ""
-
-        island_face_indices = [i for i, isl in face_island.items() if isl == piece.piece_id]
-        # Duplicates vertices along any seam edges internal to this island
-        # (e.g. a dart cut) so the cut can actually open up when flattened,
-        # rather than BFF seeing a fully-connected mesh with no cut at all.
-        verts_list, faces_local = islands.split_island_for_flatten(
-            bm, island_face_indices, seam_edges
-        )
+        island = cut.islands[piece.piece_id]
         try:
-            islands.validate_disk_topology(faces_local)
+            islands.validate_disk_topology(island.faces)
         except islands.TopologyError as exc:
-            msg = str(exc)
-            piece.error_message = msg
-            piece.flatten_dirty = True
-            errors.append(f"Piece '{piece.name}': {msg}")
+            _mark_failed(piece, str(exc))
+            errors.append(f"Piece '{piece.name}': {exc}")
             continue
-
-        pending.append((piece.uuid, piece.name, *_real_size_geometry(verts_list, faces_local, scale)))
-        island_hashes[piece.uuid] = piece.island_hash
+        pending.append((piece.uuid, piece.name, island.verts, island.faces))
 
     return {
-        "bm": bm,
         "binary_path": binary_path,
         "pending": pending,
         "errors": errors,
-        "scale": scale,
-        "island_hashes": island_hashes,
-        "signature": mesh_obj.seams_to_fur_cut_signature,
+        "to_local": cut.to_local,
+        "island_hashes": {p.uuid: p.island_hash for p in mesh_obj.seams_to_fur_pieces},
         "reset_placement": set(),
         # Not the object itself: undo replaces every object, and a reference
         # from before it is dead. This stays the same.
         "mesh_uid": mesh_obj.session_uid,
     }
+
+
+def _mark_failed(piece, message):
+    piece.error_message = message
+    piece.baked_island_hash = ""  # whatever pattern it has can't be trusted
 
 
 def _mesh_from_state(state):
@@ -504,45 +303,27 @@ def _placements_for(context, mesh_obj, results, new_uuids):
             boundaries.append((piece.uuid, [(v.co.x, v.co.y) for v in flat_obj.data.vertices]))
         if piece.uuid not in new_uuids:
             occupied.append(layout.bbox_2d([flat_obj.matrix_world @ v.co for v in flat_obj.data.vertices]))
-    units = _unit_scale(context)
+    units = cutting.unit_scale(context)
     return layout.place_new_pieces(
         boundaries, new_uuids, occupied, layout.SHELF_WIDTH / units, layout.MARGIN / units
     )
 
 
-def _flatten_finish(context, _mesh_obj, state, piece_results):
-    """Stage 3 (main thread - builds real bpy objects): given
-    piece_results (dict piece_uuid -> (stage-2 result tuple, error string),
-    exactly one entry per item in state["pending"]), lays out and
-    builds/updates every flat object + cut line, then frees state["bm"].
-    Returns the accumulated error list.
+def _flatten_finish(context, state, piece_results):
+    """Stage 3 (main thread): given piece_results (dict piece_uuid ->
+    (stage-2 result, error string), one per item in state["pending"]), lays
+    out and builds or updates every flat object and cut line. Returns a list
+    of errors.
 
     Anything may have happened since stage 1 if stage 2 ran in the
-    background - seams moved, pieces re-synced by a preview, undo - so the
-    mesh and its pieces are looked up again here."""
-    try:
-        return _build_results(context, state, piece_results)
-    finally:
-        _free_state(state)
-
-
-def _free_state(state):
-    bm = state.pop("bm", None)
-    if bm is not None:
-        bm.free()
-
-
-def _build_results(context, state, piece_results):
+    background - pieces re-synced, undo - so the mesh and its pieces are
+    looked up again. If a piece's shape has changed meanwhile, it's outdated
+    simply because the hash recorded here isn't the current one."""
     errors = list(state["errors"])
     mesh_obj = _mesh_from_state(state)
     if mesh_obj is None:
         return errors + ["The source mesh was removed while it was being flattened"]
-
     context.view_layer.update()  # flat objects' matrix_world is read below
-    # If the mesh or seams changed since stage 1, these shapes are already
-    # out of date and must stay marked so.
-    changed_since = current_signature(context, mesh_obj) != state["signature"]
-    to_local = state["scale"].inverted() if state["scale"] is not None else None
 
     results = {}
     for piece_uuid, _name, _verts, _faces in state["pending"]:
@@ -551,8 +332,7 @@ def _build_results(context, state, piece_results):
         if piece is None:
             continue
         if err is not None:
-            piece.error_message = err
-            piece.flatten_dirty = True
+            _mark_failed(piece, err)
             errors.append(f"Piece '{piece.name}': {err}")
             continue
         results[piece_uuid] = result
@@ -568,8 +348,7 @@ def _build_results(context, state, piece_results):
         if piece.uuid not in results:
             continue
         out_verts, out_faces, loop_indices, orig_verts, _boundary_2d = results[piece.uuid]
-        if to_local is not None:
-            orig_verts = [tuple(to_local @ Vector(v)) for v in orig_verts]
+        orig_verts = [tuple(state["to_local"] @ Vector(v)) for v in orig_verts]
 
         flat_obj = _build_or_update_flat_object(context, mesh_obj, piece, out_verts, out_faces, orig_verts)
         if piece.uuid in new_uuids:
@@ -585,13 +364,13 @@ def _build_results(context, state, piece_results):
             errors.append(str(exc))
 
         if links.grain_arrow(mesh_obj, piece, links.ARROW_FLAT) is not None:
-            from . import appearance
+            from . import grain
 
-            appearance.refresh_grain_arrow(context, mesh_obj, piece)
+            grain.refresh_grain_arrow(context, mesh_obj, piece)
 
         piece.baked_island_hash = state["island_hashes"][piece.uuid]
-        piece.flatten_dirty = changed_since or piece.island_hash != piece.baked_island_hash
 
+    preview.refresh_after_flatten(context, mesh_obj)
     return errors
 
 
@@ -612,7 +391,7 @@ def _flatten_pieces(context, mesh_obj, piece_uuids, reset_placement=False):
         piece_uuid: _run_piece(state["binary_path"], verts_list, faces_local)
         for piece_uuid, _piece_name, verts_list, faces_local in state["pending"]
     }
-    return _flatten_finish(context, mesh_obj, state, piece_results)
+    return _flatten_finish(context, state, piece_results)
 
 
 class SEAMS_TO_FUR_OT_flatten_piece(Operator):
@@ -633,7 +412,7 @@ class SEAMS_TO_FUR_OT_flatten_piece(Operator):
             self.report({"ERROR"}, "No active piece selected")
             return {"CANCELLED"}
         piece = mesh_obj.seams_to_fur_pieces[mesh_obj.seams_to_fur_active_piece_index]
-        # _flatten_pieces re-syncs (clears + rebuilds) seams_to_fur_pieces, which
+        # _flatten_pieces may rebuild seams_to_fur_pieces, which
         # invalidates this reference - don't touch `piece` after the call.
         piece_uuid, piece_name = piece.uuid, piece.name
 
@@ -655,7 +434,7 @@ class SEAMS_TO_FUR_OT_flatten_all(Operator):
     main thread, and a modal timer drives waiting for it instead of
     blocking execute(), so Blender's UI (viewport redraws, other windows,
     the Esc key) stays responsive for however long that takes. Stage 1
-    (compute_islands - the mesh cut/flood-fill) still runs synchronously up
+    (the mesh cut) still runs synchronously up
     front regardless: it touches live bmesh/bpy data, which Blender's
     Python API isn't safe to touch from a background thread without a much
     larger refactor - so on a very heavy mesh there's still a real pause
@@ -708,7 +487,7 @@ class SEAMS_TO_FUR_OT_flatten_all(Operator):
         pending = self._state["pending"]
 
         if not pending:
-            errors = _flatten_finish(context, mesh_obj, self._state, {})
+            errors = _flatten_finish(context, self._state, {})
             return self._finish_report(mesh_obj, errors)
 
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(pending)))
@@ -743,7 +522,7 @@ class SEAMS_TO_FUR_OT_flatten_all(Operator):
         state = self._state
         try:
             piece_results = {piece_uuid: future.result() for piece_uuid, future in self._futures}
-            errors = _flatten_finish(context, None, state, piece_results)
+            errors = _flatten_finish(context, state, piece_results)
         except Exception as exc:
             traceback.print_exc()
             self.report({"ERROR"}, f"Flatten All failed: {exc}")
@@ -764,9 +543,7 @@ class SEAMS_TO_FUR_OT_flatten_all(Operator):
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
         self._futures = None
-        if self._state is not None:
-            _free_state(self._state)
-            self._state = None
+        self._state = None
 
     def _finish_report(self, mesh_obj, errors):
         n_pieces = len(mesh_obj.seams_to_fur_pieces) if mesh_obj is not None else 0
@@ -792,7 +569,7 @@ class SEAMS_TO_FUR_OT_reset_placement(Operator):
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        piece_uuid = _active_piece_uuid(mesh_obj)
+        piece_uuid = pieces.active_uuid(mesh_obj)
         if piece_uuid is None:
             self.report({"ERROR"}, "No active piece selected")
             return {"CANCELLED"}

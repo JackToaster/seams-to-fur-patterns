@@ -14,7 +14,7 @@ seams_to_fur.draw_seam_curve (it can raycast onto the target mesh's surface,
 which native Edit Mode can't), then edit further with Tab + Edit Mode and
 whatever modifiers you like - resolution and the display tube both read
 the skeleton's *evaluated* geometry (see geometry.curve_display and
-geometry.islands), so anything you do to it is automatically respected.
+geometry.seam_network), so anything you do to it is automatically respected.
 """
 
 import bmesh
@@ -140,9 +140,7 @@ def refresh_display(context, curve_obj, force=False):
     # this curve's name - since the whole session-only signature is just a
     # name-keyed dict) must never make this skip creating a tube that
     # isn't there. With that check, a stale/wrong entry can only ever cost
-    # one redundant rebuild, never leave the tube missing - same
-    # correctness guarantee island_cache.py's signature cache documents
-    # for itself.
+    # one redundant rebuild, never leave the tube missing.
     signature = (tuple(tuple(round(c, 6) for c in v) for v in verts), tuple(edges))
     tube_obj = _tube_object_for(curve_obj)
     if not force and tube_obj is not None and _last_skeleton_signature.get(curve_obj.name) == signature:
@@ -173,9 +171,7 @@ def create_seam_curve_object(context, mesh_obj, points, closed, name="SeamCurve"
     By default the points form one path (a loop if closed). Pass edges - a
     list of (i, j) index pairs into points - to build an arbitrary
     branching skeleton instead (closed is then ignored). Seams that cross
-    or meet each other should share a vertex in one skeleton like this:
-    junctions are only guaranteed to cut cleanly within a single curve
-    object (see geometry.islands' shared vertex_cache)."""
+    or meet don't have to be one object - see geometry.seam_network."""
     mesh_data = bpy.data.meshes.new(name)
     bm = bmesh.new()
     bm_verts = [bm.verts.new(p) for p in points]
@@ -195,9 +191,6 @@ def create_seam_curve_object(context, mesh_obj, points, closed, name="SeamCurve"
     _get_or_create_collection(context, SEAM_CURVE_COLLECTION).objects.link(curve_obj)
 
     refresh_display(context, curve_obj)
-
-    for entry in mesh_obj.seams_to_fur_pieces:
-        entry.flatten_dirty = True
 
     return curve_obj
 
@@ -394,8 +387,6 @@ class SEAMS_TO_FUR_OT_draw_seam_curve(Operator):
         self._remove_preview_object()
         self._finish_skeleton(cyclic)
         refresh_display(context, self.curve_obj)
-        for entry in self.mesh_obj.seams_to_fur_pieces:
-            entry.flatten_dirty = True
         context.area.header_text_set(None)
         self.report(
             {"INFO"}, f"Seam curve with {len(self.points)} point(s) ({'closed' if cyclic else 'open'})"
@@ -493,9 +484,6 @@ class SEAMS_TO_FUR_OT_refresh_seam_display(Operator):
         if tube_obj is None:
             self.report({"ERROR"}, "Source mesh for this seam curve no longer exists")
             return {"CANCELLED"}
-        mesh_obj = links.source_mesh(curve_obj)
-        for entry in mesh_obj.seams_to_fur_pieces:
-            entry.flatten_dirty = True
         return {"FINISHED"}
 
 
@@ -541,8 +529,6 @@ class SEAMS_TO_FUR_OT_mirror_seam_curve(Operator):
             )
 
         refresh_display(context, curve_obj)
-        for entry in mesh_obj.seams_to_fur_pieces:
-            entry.flatten_dirty = True
         return {"FINISHED"}
 
 

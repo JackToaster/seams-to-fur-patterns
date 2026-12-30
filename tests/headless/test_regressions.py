@@ -159,7 +159,8 @@ def test_object_scale():
     originals = piece.flat_object.data.attributes["seams_to_fur_orig_co"].data
     assert abs(max(abs(item.vector.x) for item in originals) - 0.3) < 1e-4
 
-    flatten = _modules()[1]
+    from bl_ext.user_default.seams_to_fur.operators import cutting
+
     _clean_scene()
     bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0)
     sphere = bpy.context.active_object
@@ -167,8 +168,9 @@ def test_object_scale():
         sphere.scale = scale
         sphere.seams_to_fur_thickness_mm = 100.0
         bpy.context.view_layer.update()
-        bm = flatten._evaluated_bmesh(bpy.context, sphere)
-        radii = [(sphere.matrix_world @ v.co).length for v in bm.verts]
+        bm = cutting._sized_bmesh(bpy.context, sphere, cutting.scale_matrix(sphere))
+        radii = [v.co.length for v in bm.verts]
+        assert all(f.normal.dot(f.calc_center_median()) > 0 for f in bm.faces), "the surface is inside out"
         bm.free()
         assert all(abs(r - 2.1) < 1e-3 for r in radii), f"{scale}: radii {min(radii)}..{max(radii)}, expected 2.1"
 
@@ -205,11 +207,14 @@ def test_export_blocked():
 
     curve = _seam(mesh_obj, 0.0)
     error = _export_error(mesh_obj)
-    assert error and "Piece 1" in error, error
-    _flatten_all(mesh_obj)
+    assert error and "changed" in error, error
+    pieces = _flatten_all(mesh_obj)
     assert _export_error(mesh_obj) is None
+    pieces[1].baked_island_hash = ""
+    error = _export_error(mesh_obj)
+    assert error and pieces[1].name in error and pieces[0].name not in error, error
+    _flatten_all(mesh_obj)
 
-    # None of these set the dirty flag on their own.
     curve.location.x = 0.1
     assert _export_error(mesh_obj), "moving the seam object went unnoticed"
     _flatten_all(mesh_obj)
@@ -265,7 +270,8 @@ def test_flatten_piece_identity():
         assert getattr(bpy.ops.seams_to_fur, op)() == {"FINISHED"}
         pieces = mesh_obj.seams_to_fur_pieces
         assert len(pieces) == 3
-        assert [p.uuid for p in pieces if not p.flatten_dirty] == [wanted], f"{op} baked the wrong piece"
+        assert not next(p for p in pieces if p.uuid == wanted).flatten_dirty, f"{op} baked the wrong piece"
+        assert any(p.flatten_dirty for p in pieces if p.uuid != wanted), "only one piece was asked for"
         assert pieces[mesh_obj.seams_to_fur_active_piece_index].uuid == wanted, "the selection moved to another piece"
 
 
@@ -278,10 +284,10 @@ def test_renames():
     for piece in pieces:
         piece.grain_anchor, piece.grain_direction = piece.sample_point, (0, 1, 0)
         piece.has_grain_direction = True
-        from bl_ext.user_default.seams_to_fur.operators import appearance
+        from bl_ext.user_default.seams_to_fur.operators import grain
 
-        appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
-    bpy.ops.seams_to_fur.refresh_fur_preview(density=20)
+        grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    bpy.ops.seams_to_fur.show_preview(mode="FUR", fur_density=20)
     uuids = sorted(p.uuid for p in pieces)
     n_objects, n_collections = len(bpy.data.objects), len(bpy.data.collections)
 
@@ -296,13 +302,13 @@ def test_renames():
     pieces = _flatten_all(mesh_obj)
     seam_curve.refresh_display(bpy.context, curve, force=True)
     for piece in pieces:
-        appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
-    assert bpy.ops.seams_to_fur.refresh_fur_preview(density=20) == {"FINISHED"}  # 12c
-    assert bpy.ops.seams_to_fur.refresh_preview(kind="CUT") == {"FINISHED"}
+        grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    assert bpy.ops.seams_to_fur.show_preview(mode="FUR", fur_density=20) == {"FINISHED"}  # 12c
+    assert bpy.ops.seams_to_fur.show_preview(mode="DISTORTION") == {"FINISHED"}
     assert sorted(p.uuid for p in pieces) == uuids
-    # Only the decoy, and the cut preview with its collection, are new.
-    assert len(bpy.data.objects) == n_objects + 2, sorted(o.name for o in bpy.data.objects)
-    assert len(bpy.data.collections) == n_collections + 1, sorted(c.name for c in bpy.data.collections)
+    # Only the decoy is new.
+    assert len(bpy.data.objects) == n_objects + 1, sorted(o.name for o in bpy.data.objects)
+    assert len(bpy.data.collections) == n_collections, sorted(c.name for c in bpy.data.collections)
 
 
 @test("#5: links survive saving and loading")
@@ -356,7 +362,7 @@ def test_migrates_old_files():
     assert error and "Flatten All" in error, "can't know an old file's pieces are current"
     n_objects = len(bpy.data.objects)
     for piece in mesh_obj.seams_to_fur_pieces:
-        piece.flatten_dirty = True
+        piece.baked_island_hash = ""
     pieces = _flatten_all(mesh_obj)
     assert len(pieces) == 2 and len(bpy.data.objects) == n_objects
     for before, piece in zip(boxes, pieces):
@@ -379,6 +385,8 @@ def test_example_file():
 
 @test("#6: a seam moved while pieces flatten in the background leaves them marked outdated")
 def test_edit_during_flatten():
+    from bl_ext.user_default.seams_to_fur.operators import pieces
+
     flatten = _modules()[1]
     for refresh_preview in (True, False):
         mesh_obj = _grid()
@@ -390,9 +398,9 @@ def test_edit_during_flatten():
             v.co.x = 0.15
         curve.data.update()
         if refresh_preview:
-            bpy.ops.seams_to_fur.refresh_preview(kind="CUT")
-        flatten._flatten_finish(bpy.context, mesh_obj, state, results)
-        assert all(p.flatten_dirty for p in mesh_obj.seams_to_fur_pieces)
+            bpy.ops.seams_to_fur.show_preview(mode="COLOR")
+        flatten._flatten_finish(bpy.context, state, results)
+        assert len(pieces.outdated(bpy.context, mesh_obj)) == 2
         assert _export_error(mesh_obj)
         _flatten_all(mesh_obj)
         areas = sorted(abs(_area(p["boundary_mm"])) for p in _gather(mesh_obj))
@@ -411,21 +419,21 @@ def test_undo_during_flatten():
     bpy.ops.ed.undo_push(message="flattened")
     mesh_obj = bpy.data.objects["G"]
     _activate(mesh_obj)
-    mesh_obj.seams_to_fur_pieces[0].flatten_dirty = True
+    mesh_obj.seams_to_fur_pieces[0].baked_island_hash = ""
     state = flatten._flatten_prepare(bpy.context, mesh_obj, None)
     results = {u: flatten._run_piece(state["binary_path"], v, f) for u, _n, v, f in state["pending"]}
     assert results
     assert bpy.ops.ed.undo() == {"FINISHED"}
-    flatten._flatten_finish(bpy.context, mesh_obj, state, results)
+    flatten._flatten_finish(bpy.context, state, results)
     mesh_obj = bpy.data.objects["G"]
     assert len(_flatten_all(mesh_obj)) == 2
     assert _export_error(mesh_obj) is None
 
     # And if the mesh is gone altogether:
-    mesh_obj.seams_to_fur_pieces[0].flatten_dirty = True
+    mesh_obj.seams_to_fur_pieces[0].baked_island_hash = ""
     state = flatten._flatten_prepare(bpy.context, mesh_obj, None)
     bpy.data.objects.remove(mesh_obj, do_unlink=True)
-    errors = flatten._flatten_finish(bpy.context, None, state, {})
+    errors = flatten._flatten_finish(bpy.context, state, {})
     assert errors and "removed" in errors[0]
 
 
@@ -454,7 +462,7 @@ def test_no_stacking():
     _assert_no_overlap(mesh_obj)
     before = [_world_box(p.flat_object) for p in mesh_obj.seams_to_fur_pieces]
     for piece in mesh_obj.seams_to_fur_pieces:
-        piece.flatten_dirty = True
+        piece.baked_island_hash = ""
     _flatten_all(mesh_obj)
     after = [_world_box(p.flat_object) for p in mesh_obj.seams_to_fur_pieces]
     assert all(abs(a - b) < 1e-5 for x, y in zip(before, after) for a, b in zip(x, y)), "a re-bake moved a piece"
@@ -523,18 +531,15 @@ def test_duplicated_mesh():
     assert _export_error(mesh_obj) is None
 
 
-@test("#12: syncing colors after a flatten updates the previews, and removed pieces leave nothing behind")
+@test("#12: a removed piece leaves nothing behind, and the preview follows the cut")
 def test_previews_follow_flatten():
-    _export, _flatten, links, preview, _seam_curve = _modules()
+    _export, _flatten, links, _preview, _seam_curve = _modules()
     mesh_obj = _grid()
     curve = _seam(mesh_obj, 0.0)
     for piece in _flatten_all(mesh_obj):
         piece.offset_mm = 5.0
-    bpy.ops.seams_to_fur.sync_piece_colors()
-    bpy.ops.seams_to_fur.refresh_preview(kind="SLICED")
-    bpy.ops.seams_to_fur.refresh_preview(kind="DISTORTION")
-    cut = links.preview_object(links.CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
-    assert any(e.use_seam for e in cut.data.edges)
+    bpy.ops.seams_to_fur.show_preview(mode="COLOR")
+    assert len(links.preview_objects(mesh_obj)) == 2
 
     # A copy the user made of a flat piece isn't ours to delete.
     keep = mesh_obj.seams_to_fur_pieces[0].flat_object.copy()
@@ -543,11 +548,10 @@ def test_previews_follow_flatten():
     bpy.data.objects.remove(curve)
     pieces = _flatten_all(mesh_obj)
     assert len(pieces) == 1
-    bpy.ops.seams_to_fur.sync_piece_colors()
-    cut = links.preview_object(links.CUT_PREVIEW_COLLECTION_PREFIX, mesh_obj)
-    assert not any(e.use_seam for e in cut.data.edges), "the cut preview still shows the deleted seam"
-    for prefix, count in ((links.SLICED_COLLECTION_PREFIX, 1), (links.DISTORTION_COLLECTION_PREFIX, 1)):
-        assert len(links.get_collection(prefix, mesh_obj).objects) == count
+    assert len(links.preview_objects(mesh_obj)) == 1
+    bpy.ops.seams_to_fur.show_preview(mode="COLOR")
+    objs = links.preview_objects(mesh_obj)
+    assert len(objs) == 1 and _world_box(objs[0])[0] < -0.29 and _world_box(objs[0])[2] > 0.29
     flats = [o.name for o in links.get_collection(links.PATTERN_COLLECTION_PREFIX, mesh_obj).objects]
     assert len(flats) == 2, f"expected one piece and its cut line, got {flats}"
     assert keep_name in bpy.data.objects
@@ -555,11 +559,10 @@ def test_previews_follow_flatten():
 
 @test("#13: previews go stale when a seam or a modifier's target changes, not when nothing did")
 def test_signature():
-    _export, _flatten, links, preview, _seam_curve = _modules()
+    from bl_ext.user_default.seams_to_fur.operators import cutting
 
     def signature():
-        bpy.context.view_layer.update()
-        return preview.source_signature(mesh_obj)
+        return cutting.current_signature(bpy.context, mesh_obj)
 
     mesh_obj = _grid()
     curve = _seam(mesh_obj, 0.0)
@@ -573,7 +576,7 @@ def test_signature():
         curve.location.x += 0.1
 
     def move_target():
-        cutter.location.z -= 0.5
+        cutter.location.z -= 0.95
 
     def edit_target():
         cutter.data.vertices[0].co.x += 0.1
@@ -600,11 +603,11 @@ def test_signature():
 @test("#15: a missing BFF binary is a normal error, reported before the cut")
 def test_missing_binary():
     from bl_ext.user_default.seams_to_fur.backends import bff
+    from bl_ext.user_default.seams_to_fur.operators import cutting
 
-    _export, flatten, _links, preview, _seam_curve = _modules()
     mesh_obj = _grid()
     _activate(mesh_obj)
-    original_find, original_cut = bff.find_binary, flatten.compute_islands
+    original_find, original_cut = bff.find_binary, cutting.get_cut
 
     def missing(_dir):
         raise bff.BFFError("no binary here")
@@ -612,17 +615,15 @@ def test_missing_binary():
     def no_cut(*_args):
         raise AssertionError("cut the mesh before checking for the binary")
 
-    bff.find_binary, flatten.compute_islands = missing, no_cut
+    bff.find_binary, cutting.get_cut = missing, no_cut
     try:
-        for op, kwargs in (("flatten_all", {}), ("refresh_preview", {"kind": "DISTORTION"})):
-            try:
-                getattr(bpy.ops.seams_to_fur, op)(**kwargs)
-                raise AssertionError(f"{op} should have reported an error")
-            except RuntimeError as exc:
-                assert "no binary here" in str(exc) and "Traceback" not in str(exc), exc
+        try:
+            bpy.ops.seams_to_fur.flatten_all()
+            raise AssertionError("flatten_all should have reported an error")
+        except RuntimeError as exc:
+            assert "no binary here" in str(exc) and "Traceback" not in str(exc), exc
     finally:
-        bff.find_binary, flatten.compute_islands = original_find, original_cut
-    assert not mesh_obj.hide_get(), "a preview that couldn't be built must not hide the mesh"
+        bff.find_binary, cutting.get_cut = original_find, original_cut
 
 
 @test("#16: a tube with one lengthwise seam flattens to its unrolled rectangle")
@@ -650,25 +651,25 @@ def test_slit_tube():
 @test("#20: editing the grain direction directly moves the arrow and the fur")
 def test_grain_edit():
     _export, _flatten, links, _preview, _seam_curve = _modules()
-    from bl_ext.user_default.seams_to_fur.operators import appearance
+    from bl_ext.user_default.seams_to_fur.operators import grain
 
     mesh_obj = _grid()
     piece = _flatten_all(mesh_obj)[0]
     piece.grain_anchor, piece.grain_direction = piece.sample_point, (1, 0, 0)
     assert links.grain_arrow(mesh_obj, piece, links.ARROW_CURVED) is None
     piece.has_grain_direction = True
-    appearance.refresh_grain_arrow(bpy.context, mesh_obj, piece)
-    bpy.ops.seams_to_fur.refresh_fur_preview(density=20)
+    grain.refresh_grain_arrow(bpy.context, mesh_obj, piece)
+    bpy.ops.seams_to_fur.show_preview(mode="FUR", fur_density=20)
     piece = mesh_obj.seams_to_fur_pieces[0]
     arrow = links.grain_arrow(mesh_obj, piece, links.ARROW_CURVED)
-    uv = links.sliced_object(mesh_obj, piece).data.uv_layers[0].data
+    uv = links.preview_object(mesh_obj, piece).data.uv_layers[0].data
     uv_before = [tuple(item.uv) for item in uv]
     assert max(v.co.x for v in arrow.data.vertices) > 0.05
 
     piece.grain_direction = (0, 1, 0)
     arrow = links.grain_arrow(mesh_obj, piece, links.ARROW_CURVED)
     assert max(v.co.y for v in arrow.data.vertices) > 0.05 > max(v.co.x for v in arrow.data.vertices)
-    uv = links.sliced_object(mesh_obj, piece).data.uv_layers[0].data
+    uv = links.preview_object(mesh_obj, piece).data.uv_layers[0].data
     assert any((Vector(item.uv) - Vector(old)).length > 0.01 for item, old in zip(uv, uv_before))
 
 
@@ -699,19 +700,23 @@ def test_impossible_allowance():
     assert not piece.error_message and piece.cut_line is not None
 
 
-@test("#22: drawing the panel reads the mesh at most once per panel")
+@test("#22: drawing the panel reads the mesh at most once, and not at all if nothing changed")
 def test_panel_signature_cost():
-    from bl_ext.user_default.seams_to_fur.geometry import island_cache
+    from bl_ext.user_default.seams_to_fur.operators import cutting
     from bl_ext.user_default.seams_to_fur.ui import panels
 
-    preview = _modules()[3]
     mesh_obj = _grid()
     _flatten_all(mesh_obj)
-    for kind in preview.PREVIEW_KINDS:
-        bpy.ops.seams_to_fur.refresh_preview(kind=kind)
+    for mode in ("COLOR", "FUR", "DISTORTION"):
+        bpy.ops.seams_to_fur.show_preview(mode=mode)
 
     class Layout:
         """Accepts any layout call; every sub-layout is itself."""
+
+        labels = []
+
+        def label(self, text="", **_kwargs):
+            self.labels.append(text)
 
         def __getattr__(self, _name):
             return lambda *_args, **_kwargs: self
@@ -719,16 +724,28 @@ def test_panel_signature_cost():
     class FakePanel:
         layout = Layout()
 
-    calls = []
-    original = island_cache.compute_signature
-    island_cache.compute_signature = lambda *args: calls.append(1) or original(*args)
-    try:
+    def draw():
+        calls.clear()
+        Layout.labels.clear()
         for panel in (panels.SEAMS_TO_FUR_PT_main, panels.SEAMS_TO_FUR_PT_appearance):
-            calls.clear()
             panel.draw(FakePanel, bpy.context)
-            assert len(calls) == 1, f"{panel.__name__} computed the signature {len(calls)} times"
+        return len(calls), "Changed since the last flatten" in Layout.labels
+
+    calls = []
+    original = cutting.compute_signature
+    cutting.compute_signature = lambda *args: calls.append(1) or original(*args)
+    try:
+        bpy.context.view_layer.update()
+        reads, changed = draw()
+        assert reads <= 1 and not changed
+        assert draw() == (0, False)
+        mesh_obj.data.vertices[0].co.x -= 0.1
+        mesh_obj.data.update()
+        bpy.context.view_layer.update()
+        assert draw() == (1, True), "the panel doesn't show that the mesh changed"
+        assert draw() == (0, True)
     finally:
-        island_cache.compute_signature = original
+        cutting.compute_signature = original
 
 
 @test("#17: disabling the add-on removes every property it added")
@@ -743,6 +760,239 @@ def test_unregister_clean():
         assert not [name for name in names if "seams_to_fur" in name], names
     finally:
         bpy.ops.preferences.addon_enable(module=ADDON_MODULE)
+
+
+@test("looking at the preview never changes the piece list")
+def test_preview_keeps_pieces():
+    links = _modules()[2]
+    mesh_obj = _grid()
+    curve = _seam(mesh_obj, 0.0)
+    pieces = _flatten_all(mesh_obj)
+    for i, piece in enumerate(pieces):
+        piece.offset_mm = 5.0 + i
+        piece.color = (0.1 * i, 0.5, 0.5, 1.0)
+
+    def state():
+        return [(p.uuid, p.name, p.offset_mm, tuple(p.color), p.flat_object.name) for p in pieces]
+
+    before = state()
+    # Mid-edit, the seam doesn't divide the mesh any more...
+    for v in curve.data.vertices:
+        v.co.y *= 0.5
+    curve.data.update()
+    for mode in ("COLOR", "DISTORTION", "FUR"):
+        assert bpy.ops.seams_to_fur.show_preview(mode=mode) == {"FINISHED"}
+        assert len(links.preview_objects(mesh_obj)) == 1
+        assert state() == before, "a preview changed or removed pieces"
+    # ...and finished, everything is as it was.
+    for v in curve.data.vertices:
+        v.co.y *= 2.0
+    curve.data.update()
+    _flatten_all(mesh_obj)
+    assert state() == before
+
+    # A part that isn't in the list yet is shown, but in gray.
+    _seam(mesh_obj, 0.15, name="S2")
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    shown = links.preview_objects(mesh_obj)
+    assert len(shown) == 3 and sum(links.PIECE_UUID_PROP not in o for o in shown) == 1 and state() == before
+    assert len(_flatten_all(mesh_obj)) == 3
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    assert all(links.PIECE_UUID_PROP in o for o in links.preview_objects(mesh_obj))
+
+
+@test("only the pieces a seam edit actually changed are flattened again")
+def test_only_changed_pieces_reflatten():
+    flatten = _modules()[1]
+    mesh_obj = _grid()
+    _seam(mesh_obj, 0.0)
+    _flatten_all(mesh_obj)
+    flattened = []
+    original = flatten._flatten_run_one
+    flatten._flatten_run_one = lambda *args: flattened.append(1) or original(*args)
+    try:
+        _flatten_all(mesh_obj)
+        assert not flattened
+        # Splits the right piece only.
+        _seam(mesh_obj, 0.15, name="S2")
+        assert len(_flatten_all(mesh_obj)) == 3
+        assert len(flattened) == 2, f"{len(flattened)} pieces were flattened"
+    finally:
+        flatten._flatten_run_one = original
+    assert _export_error(mesh_obj) is None
+
+
+@test("a dart along the mesh's own edges makes its piece outdated")
+def test_dart_on_existing_edges():
+    mesh_obj = _grid()
+    _flatten_all(mesh_obj)
+    seam_curve = _modules()[4]
+    x = mesh_obj.data.vertices[0].co.x
+    xs = sorted({round(v.co.x, 6) for v in mesh_obj.data.vertices})
+    x = xs[len(xs) // 2]
+    seam_curve.create_seam_curve_object(bpy.context, mesh_obj, [Vector((x, -0.3, 0)), Vector((x, 0.0, 0))], False)
+    piece = mesh_obj.seams_to_fur_pieces[0]
+    vertices = len(piece.flat_object.data.vertices)
+    piece = _flatten_all(mesh_obj)[0]
+    assert len(piece.flat_object.data.vertices) > vertices, "the dart wasn't cut open"
+
+
+@test("distortion matches a known stretch, and needs an up-to-date flat piece")
+def test_distortion_values():
+    links = _modules()[2]
+    mesh_obj = _grid()
+    mesh_obj.scale = (2, 1, 1)
+    piece = _flatten_all(mesh_obj)[0]
+
+    def values():
+        assert bpy.ops.seams_to_fur.show_preview(mode="DISTORTION") == {"FINISHED"}
+        obj = links.preview_object(mesh_obj, mesh_obj.seams_to_fur_pieces[0])
+        attribute = obj.data.attributes.get("seams_to_fur_distortion")
+        return obj, [item.value for item in attribute.data] if attribute else None
+
+    _obj, flat = values()
+    assert all(abs(v - 1.0) < 1e-3 for v in flat), f"a flat sheet isn't distorted: {min(flat)}..{max(flat)}"
+    for v in piece.flat_object.data.vertices:
+        v.co.x *= 1.3
+    _obj, stretched = values()
+    assert all(abs(v - 1.3) < 2e-3 for v in stretched), f"{min(stretched)}..{max(stretched)}, expected 1.3"
+
+    mesh_obj.data.vertices[0].co.x -= 0.1
+    mesh_obj.data.update()
+    obj, _values = values()
+    assert obj.data.materials[0].name == "STF No Data", "showed distortion from an outdated flat piece"
+    # Flattening brings a distortion preview that's on screen up to date.
+    _flatten_all(mesh_obj)
+    obj = links.preview_object(mesh_obj, mesh_obj.seams_to_fur_pieces[0])
+    assert obj.data.materials[0].name != "STF No Data"
+    assert abs(obj.data.attributes["seams_to_fur_distortion"].data[0].value - 1.0) < 2e-2
+
+
+@test("seams that are disabled in viewports are reported if that would lose their modifiers")
+def test_disabled_seam():
+    mesh_obj = _grid()
+    curve = _seam(mesh_obj, 0.1)
+    mirror = curve.modifiers.new("M", "MIRROR")
+    mirror.mirror_object = mesh_obj
+    assert len(_flatten_all(mesh_obj)) == 3
+    coll = curve.users_collection[0]
+    for hide, show in (
+        (lambda: setattr(curve, "hide_viewport", True), lambda: setattr(curve, "hide_viewport", False)),
+        (lambda: setattr(coll, "hide_viewport", True), lambda: setattr(coll, "hide_viewport", False)),
+    ):
+        hide()
+        _activate(mesh_obj)
+        try:
+            bpy.ops.seams_to_fur.flatten_all()
+            raise AssertionError("cut with a seam whose modifiers Blender ignores")
+        except RuntimeError as exc:
+            assert "disabled in viewports" in str(exc), exc
+        assert len(mesh_obj.seams_to_fur_pieces) == 3
+        show()
+        assert _export_error(mesh_obj) is None
+    # The eye icon is fine.
+    curve.hide_set(True)
+    assert _export_error(mesh_obj) is None and len(_flatten_all(mesh_obj)) == 3
+
+
+def _count_pieces(mesh_obj, seams):
+    seam_curve = _modules()[4]
+    for i, (points, closed) in enumerate(seams):
+        seam_curve.create_seam_curve_object(bpy.context, mesh_obj, [Vector(p) for p in points], closed, name=f"S{i}")
+    return len(_flatten_all(mesh_obj))
+
+
+@test("separate seams can cross, meet, and stop just short of each other")
+def test_separate_seams_join():
+    horizontal = ([(-0.3, 0.013, 0), (0.3, 0.041, 0)], False)
+    vertical = ([(0.02, -0.3, 0), (-0.04, 0.3, 0)], False)
+    assert _count_pieces(_grid(), [horizontal, vertical]) == 4
+    assert _count_pieces(_grid(), [vertical, horizontal]) == 4
+
+    main = ([(-0.3, 0.0, 0), (0.3, 0.0, 0)], False)
+    for gap in (0.0, 0.0015, -0.0015):  # exact, short of it, past it
+        branch = ([(0.05, gap, 0), (0.08, 0.3, 0)], False)
+        assert _count_pieces(_grid(), [main, branch]) == 3, gap
+        assert _count_pieces(_grid(), [branch, main]) == 3, gap
+    # Two ends from opposite sides, not quite at the same spot.
+    ends = [([(0.05, 0.001, 0), (0.08, 0.3, 0)], False), ([(0.051, -0.001, 0), (0.0, -0.3, 0)], False)]
+    assert _count_pieces(_grid(), [*ends, main]) == 4
+    # One seam continuing another.
+    assert _count_pieces(_grid(), [([(-0.3, 0, 0), (0.01, 0.02, 0)], False), ([(0.011, 0.02, 0), (0.3, 0, 0)], False)]) == 2
+    # An end that's clearly meant to stop short stays a dart.
+    assert _count_pieces(_grid(), [main, ([(0.05, 0.02, 0), (0.08, 0.3, 0)], False)]) == 2
+
+
+@test("the example's seams cut the same as separate objects as they do as one")
+def test_separate_example_seams():
+    _clean_scene()
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4, radius=0.1)
+    body = bpy.context.active_object
+
+    def loop(z):
+        r = math.sqrt(0.01 - z * z)
+        return [(r * math.cos(a), r * math.sin(a), z) for a in (2 * math.pi * i / 48 for i in range(48))]
+
+    def lengthwise(angle, overshoot):
+        lats = [-0.65 - overshoot + (1.3 + 2 * overshoot) * i / 16 for i in range(17)]
+        return [(0.1 * math.cos(t) * math.cos(angle), 0.1 * math.cos(t) * math.sin(angle), 0.1 * math.sin(t)) for t in lats]
+
+    heights = [0.1 * math.sin(t) for t in (-0.65, -0.2, 0.25, 0.65)]
+    seams = [(loop(z), True) for z in heights]
+    seams += [(lengthwise(0.07, 0.0), False), (lengthwise(0.07 + math.pi, 0.05), False)]
+    assert _count_pieces(body, seams) == 8
+    areas = [abs(_area(p["boundary_mm"])) for p in _gather(body)]
+    assert abs(sum(areas) - 4 * math.pi * 100**2) < 4 * math.pi * 100**2 * 0.02
+
+
+@test("a file with the old separate previews is cleaned up on load")
+def test_retired_previews():
+    links = _modules()[2]
+    mesh_obj = _grid()
+    _flatten_all(mesh_obj)
+    for kind, prefix in enumerate(links._RETIRED_COLLECTION_PREFIXES):
+        coll = bpy.data.collections.new(f"{prefix}G")
+        bpy.context.scene.collection.children.link(coll)
+        coll[links.KIND_PROP], coll[links.SOURCE_PROP] = prefix, mesh_obj
+        obj = bpy.data.objects.new(f"old{kind}", mesh_obj.data.copy())
+        coll.objects.link(obj)
+        links.tag(obj, mesh_obj)
+    mine = bpy.data.objects.new("mine", None)
+    coll.objects.link(mine)
+    mesh_obj.hide_set(True)
+    path = str(Path(tempfile.mkdtemp()) / "x.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    mesh_obj = bpy.data.objects["G"]
+    assert not mesh_obj.hide_get(), "nothing left to look at"
+    assert not [o.name for o in bpy.data.objects if o.name.startswith("old")]
+    assert "mine" in bpy.data.objects, "deleted something the user put there"
+    assert _export_error(mesh_obj) is None
+
+
+@test("a seam that skims along a mesh edge has no gaps")
+def test_seam_along_mesh_edge():
+    # One of its vertices ends up exactly on an edge that isn't its own,
+    # which used to leave the seam broken there.
+    _clean_scene()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6, size=2)
+    sheet = bpy.context.active_object
+
+    def height(x, y):
+        return 0.5 * math.cos(x * 1.2) * math.cos(y * 1.1)
+
+    for v in sheet.data.vertices:
+        v.co.z = height(v.co.x, v.co.y)
+    bpy.ops.object.shade_smooth()
+    sheet.modifiers.new("Subdivision", "SUBSURF").levels = 1
+
+    def line(a, b):
+        points = [Vector(a).lerp(Vector(b), i / 9) for i in range(10)]
+        return [(x, y, height(x, y)) for x, y in points], False
+
+    main = line((-1.0, 0.1685), (1.0, 0.1685))
+    branch = line((-0.5153, 0.1669), (-0.4954, -1.0))
+    assert _count_pieces(sheet, [main, branch]) == 3
 
 
 def run_all():

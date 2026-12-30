@@ -99,40 +99,6 @@ def resample_edges(verts, edges, segment_length):
     return new_verts, new_edges
 
 
-def resample_path(verts, path, segment_length):
-    """Resamples one continuous chain of skeleton vertex indices (see
-    geometry.mesh_cut.decompose_into_runs - a "run": a maximal
-    non-branching walk between branch points/endpoints, or a full closed
-    loop) into a single, arc-length-spaced point sequence.
-
-    Unlike resample_edges, which treats every edge independently and so
-    creates a *separate* point at each internal joint for each of the two
-    edges meeting there, this produces exactly one point per joint - the
-    whole point of working in "runs" rather than raw edges is to build a
-    single, genuinely connected ribbon later, with no near-duplicate
-    vertices at shared joints for the exact boolean solver to get
-    confused by.
-
-    If path is closed (path[0] == path[-1], a loop with no branch points
-    at all), the returned list does *not* repeat the shared start/end
-    point - callers should wrap the last point back to the first
-    themselves (see mesh_cut.bisect_with_ribbon).
-    """
-    points = [verts[path[0]]]
-    for i in range(len(path) - 1):
-        a, b = verts[path[i]], verts[path[i + 1]]
-        length = (b - a).length
-        n_segments = max(1, round(length / segment_length))
-        for k in range(1, n_segments + 1):
-            t = k / n_segments
-            points.append(a + (b - a) * t)
-
-    closed = path[0] == path[-1]
-    if closed:
-        points.pop()  # last point duplicates points[0]
-    return points, closed
-
-
 def project_onto_surface(points, bvh, mesh_obj, bias_world=None):
     """Snaps each point (world space) to the nearest point on the target
     mesh's surface. bias_world, when given, nudges the *query* position
