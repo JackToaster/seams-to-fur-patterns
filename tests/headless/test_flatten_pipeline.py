@@ -619,11 +619,11 @@ def test_svg_export():
 def test_material_thickness_offset():
     _clean_scene()
     # Tests the shell-offset mechanism itself (geometry.flatten's
-    # cutting._sized_bmesh) directly, rather than round-tripping through the
+    # geometry.cut_job._build_bmesh) directly, rather than round-tripping through the
     # full flatten -> BFF -> piece-uuid-tracking -> area-rescale pipeline:
     # that higher-level path has its own, separate flakiness unrelated to
     # material thickness (an explicit area-correction rescale in
-    # _flatten_pieces forces each piece's *output* area to always exactly
+    # _flatten_steps forces each piece's *output* area to always exactly
     # equal its *3D input* area by construction - so a real assertion here
     # already reduces to this same lower-level check anyway, without the
     # extra noise from piece re-identification between two independent
@@ -636,13 +636,13 @@ def test_material_thickness_offset():
 
     mesh_obj.seams_to_fur_thickness_mm = 0.0
     bpy.context.view_layer.update()
-    bm = cutting._sized_bmesh(bpy.context, mesh_obj, cutting.scale_matrix(mesh_obj))
+    bm = cutting.cut_job._build_bmesh(cutting._job_for(bpy.context, mesh_obj), cutting.scale_matrix(mesh_obj))
     base_radius = sum(v.co.length for v in bm.verts) / len(bm.verts)
     bm.free()
 
     mesh_obj.seams_to_fur_thickness_mm = 50.0  # 5% of the sphere's own radius
     bpy.context.view_layer.update()
-    bm = cutting._sized_bmesh(bpy.context, mesh_obj, cutting.scale_matrix(mesh_obj))
+    bm = cutting.cut_job._build_bmesh(cutting._job_for(bpy.context, mesh_obj), cutting.scale_matrix(mesh_obj))
     thick_radius = sum(v.co.length for v in bm.verts) / len(bm.verts)
     bm.free()
 
@@ -767,7 +767,7 @@ def test_new_pieces_get_unique_names():
 
     def make_cut(signature, centers_x):
         """One island per x, so each one's position is controllable."""
-        made = [cutting.Island([], [], (x + 0.5, 0.5, 0.0), f"{x}") for x in centers_x]
+        made = [cutting.Island([], [], (x + 0.5, 0.5, 0.0), f"{x}", "", 1.0) for x in centers_x]
         return cutting.Cut(signature, made, {}, mathutils.Matrix.Identity(3), False)
 
     # Bake 1: two islands -> "Piece 1" @x~0.5, "Piece 2" @x~10.5.
@@ -848,7 +848,7 @@ def test_flatten_background_stages_via_thread_pool():
     # _flatten_finish back on the main thread - via a modal timer instead
     # of a blocking call. There's no window/event loop in this headless
     # test to drive that modal loop (bpy.app.background is True, so the
-    # operator itself always takes the synchronous _flatten_pieces
+    # operator itself always takes the synchronous _flatten_steps
     # fallback here - see test_cube_two_islands etc.), so this test
     # exercises the same three staged functions directly with a real
     # ThreadPoolExecutor, the one piece of the interactive path that's

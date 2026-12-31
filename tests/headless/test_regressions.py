@@ -168,7 +168,7 @@ def test_object_scale():
         sphere.scale = scale
         sphere.seams_to_fur_thickness_mm = 100.0
         bpy.context.view_layer.update()
-        bm = cutting._sized_bmesh(bpy.context, sphere, cutting.scale_matrix(sphere))
+        bm = cutting.cut_job._build_bmesh(cutting._job_for(bpy.context, sphere), cutting.scale_matrix(sphere))
         radii = [v.co.length for v in bm.verts]
         assert all(f.normal.dot(f.calc_center_median()) > 0 for f in bm.faces), "the surface is inside out"
         bm.free()
@@ -495,7 +495,7 @@ def test_unit_scale():
     mesh_obj.seams_to_fur_active_piece_index = 0
     assert bpy.ops.seams_to_fur.set_fur_length(length_m=0.0254) == {"FINISHED"}
     assert abs(pieces[0].fur_length - 25.4) < 1e-4
-    assert any(p["fur_type"].startswith('1"') for p in _gather(mesh_obj)), "the export's label should read 1 inch"
+    assert any(p["fur_type"].startswith("25 mm") for p in _gather(mesh_obj)), "the export's label should read 25 mm"
 
 
 @test("#11: a duplicated mesh gets pieces of its own, and leaves the original's alone")
@@ -636,7 +636,7 @@ def test_slit_tube():
         bpy.ops.seams_to_fur.flatten_all()
         raise AssertionError("an uncut tube isn't a disk")
     except RuntimeError as exc:
-        assert "not a single disk" in str(exc), exc
+        assert "more of a tube" in str(exc), exc
     # Down the middle of a flat side, off the mesh's own edges.
     angle = math.pi / 24
     r = 0.1 * math.cos(angle)
@@ -1057,6 +1057,251 @@ def test_add_empty_seam_curve():
     assert _export_error(mesh_obj) is not None
     bpy.ops.object.mode_set(mode="OBJECT")
     assert len(_flatten_all(mesh_obj)) == 2
+
+
+def _circle_seam(mesh_obj, radius, center=(0.0, 0.0), n=24):
+    points = [
+        Vector((center[0] + radius * math.cos(2 * math.pi * i / n), center[1] + radius * math.sin(2 * math.pi * i / n), 0))
+        for i in range(n)
+    ]
+    return _modules()[4].create_seam_curve_object(bpy.context, mesh_obj, points, True)
+
+
+def _delete_faces(mesh_obj, unwanted):
+    import bmesh
+
+    bm = bmesh.new()
+    bm.from_mesh(mesh_obj.data)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if unwanted(f.calc_center_median())], context="FACES")
+    bm.to_mesh(mesh_obj.data)
+    bm.free()
+
+
+@test("holes: a closed seam leaves a hole the size of the piece inside it")
+def test_hole_from_seam():
+    mesh_obj = _grid(0.4)
+    _circle_seam(mesh_obj, 0.06)
+    pieces = _flatten_all(mesh_obj)
+    assert len(pieces) == 2 and not any(p.error_message for p in pieces)
+
+    inner, outer = sorted(_gather(mesh_obj, 5.0), key=lambda p: abs(_area(p["boundary_mm"])))
+    assert not inner["holes_mm"] and len(outer["holes_mm"]) == 1
+    hole = outer["holes_mm"][0]
+    circle = math.pi * 60**2
+    assert abs(abs(_area(outer["boundary_mm"])) - 400**2) < 400
+    assert abs(abs(_area(hole["boundary_mm"])) - circle) < circle * 0.03
+    assert abs(abs(_area(hole["cut_line_mm"])) - math.pi * 55**2) < circle * 0.03
+    # Matching notches: into the hole on one side, out of the disk on the other.
+    assert len(inner["notches_mm"]) == len(outer["notches_mm"]) == 3
+    from bl_ext.user_default.seams_to_fur.export import notch
+
+    for n in outer["notches_mm"]:
+        start, end = notch.slit_for(outer, n)
+        cx = sum(p[0] for p in hole["boundary_mm"]) / len(hole["boundary_mm"])
+        cy = sum(p[1] for p in hole["boundary_mm"]) / len(hole["boundary_mm"])
+        assert math.dist(end, (cx, cy)) < math.dist(start, (cx, cy)) - 4.0
+    assert all(math.dist(outer["label_pos_mm"], p) > 5.0 for p in hole["boundary_mm"])
+    assert not notch.point_in_polygon(outer["label_pos_mm"], hole["boundary_mm"])
+    assert _export_error(mesh_obj) is None
+
+
+@test("holes: an L-shaped hole doesn't distort a flat piece")
+def test_hole_no_distortion():
+    links = _modules()[2]
+    mesh_obj = _grid(0.6)
+    _delete_faces(mesh_obj, lambda c: (-0.2 < c.x < -0.1 and -0.2 < c.y < 0.2) or (-0.2 < c.x < 0.2 and -0.2 < c.y < -0.1))
+    piece = _flatten_all(mesh_obj)[0]
+    flat = links.flat_object(mesh_obj, piece).data
+    original = flat.attributes["seams_to_fur_orig_co"].data
+    for edge in flat.edges:
+        a, b = edge.vertices
+        real = (original[a].vector - original[b].vector).length
+        assert abs((flat.vertices[a].co - flat.vertices[b].co).length - real) < real * 0.001
+    gathered = _gather(mesh_obj)[0]
+    assert len(gathered["holes_mm"]) == 1
+    assert bpy.ops.seams_to_fur.show_preview(mode="DISTORTION") == {"FINISHED"}
+    assert piece.cut_line is None
+    piece.offset_mm = 5.0
+    assert len(piece.cut_line.data.splines) == 2, "the hole has a cut line of its own"
+
+
+@test("holes: too small for the allowance means marked, not cut, and a warning")
+def test_hole_too_small():
+    mesh_obj = _grid(0.4)
+    _circle_seam(mesh_obj, 0.012)
+    _flatten_all(mesh_obj)
+    warnings = []
+    outer = max(_gather(mesh_obj, 15.0, warnings), key=lambda p: abs(_area(p["boundary_mm"])))
+    assert outer["cut_line_mm"] and outer["holes_mm"][0]["cut_line_mm"] is None
+    assert any("too small for its seam allowance" in w for w in warnings), warnings
+
+
+@test("holes: a dart running off a hole stays shut on a flat piece")
+def test_hole_with_dart():
+    seam_curve = _modules()[4]
+    mesh_obj = _grid(0.6)
+    _circle_seam(mesh_obj, 0.1)
+    seam_curve.create_seam_curve_object(
+        bpy.context, mesh_obj, [Vector((0.1, 0.0, 0)), Vector((0.2, 0.0, 0))], False
+    )
+    pieces = _flatten_all(mesh_obj)
+    assert len(pieces) == 2 and not any(p.error_message for p in pieces), [p.error_message for p in pieces]
+    outer = max(_gather(mesh_obj), key=lambda p: abs(_area(p["boundary_mm"])))
+    assert abs(abs(_area(outer["boundary_mm"])) - 600**2) < 600
+
+
+@test("holes: closing a one-edge nick next to polygons doesn't break the mesh")
+def test_triangulate_reuses_no_edge():
+    from collections import Counter
+
+    from bl_ext.user_default.seams_to_fur.geometry import holes
+
+    # Two polygons sharing the edges 0-1 and 1-2, like after closing a nick:
+    # both would take the diagonal 0-2 if they could.
+    verts = [(0, 0, 0), (1, 0, 0), (2, 0.2, 0), (1, 2, 0), (1, -2, 0), (0, -1, 0)]
+    triangles = holes.triangulate(verts, [[2, 1, 0, 5, 4], [0, 1, 2, 3]])
+    assert len(triangles) == 5
+    edges = Counter(frozenset((t[i - 1], t[i])) for t in triangles for i in range(3))
+    assert max(edges.values()) == 2, edges
+
+
+def _failed(mesh_obj):
+    links = _modules()[2]
+    return {o for o in links.preview_objects(mesh_obj) if o.data.materials[0].name == "STF Can't Flatten"}
+
+
+@test("a piece that can't be flattened stands out in the preview until it's fixed")
+def test_failed_piece_highlight():
+    seam_curve = _modules()[4]
+    mesh_obj = _grid(0.6)
+    _seam(mesh_obj, 0.0)
+    # A cut on one side that reaches no edge.
+    slit = seam_curve.create_seam_curve_object(
+        bpy.context, mesh_obj, [Vector((0.15, -0.1, 0)), Vector((0.15, 0.1, 0))], False
+    )
+    _activate(mesh_obj)
+    # Before anything was flattened.
+    assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+    (bad,) = _failed(mesh_obj)
+    assert bad.show_in_front
+    (label,) = _modules()[2].preview_labels(mesh_obj)
+    assert label.show_name and label.name in ("Piece 1", "Piece 2"), label.name
+    assert 0.1 < label.location.x < 0.2, "the name isn't on the failed piece"
+    assert sum(v.co.x for v in bad.data.vertices) > 0.0, "the wrong half is highlighted"
+
+    try:
+        bpy.ops.seams_to_fur.flatten_all()
+    except RuntimeError as exc:
+        assert "doesn't reach its edge" in str(exc) and "magenta" in str(exc), exc
+    else:
+        raise AssertionError("expected an error")
+    for mode in ("DISTORTION", "COLOR"):
+        bpy.ops.seams_to_fur.show_preview(mode=mode)
+        assert _failed(mesh_obj) == {bad}
+
+    bpy.data.objects.remove(slit, do_unlink=True)
+    _flatten_all(mesh_obj)
+    assert not _failed(mesh_obj)
+    assert not any(o.show_in_front for o in _modules()[2].preview_objects(mesh_obj))
+    assert not _modules()[2].preview_labels(mesh_obj)
+
+
+@test("a tube is refused rather than flattened into a ring, and highlighted")
+def test_tube_refused():
+    _clean_scene()
+    bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.1, depth=0.3, end_fill_type="NOTHING")
+    tube = bpy.context.active_object
+    bpy.ops.seams_to_fur.show_preview(mode="COLOR")
+    assert not _failed(tube), "not known until it's tried"
+    try:
+        bpy.ops.seams_to_fur.flatten_all()
+        raise AssertionError("expected an error")
+    except RuntimeError as exc:
+        assert "more of a tube" in str(exc), exc
+    assert len(_failed(tube)) == 1
+    assert "failed to flatten" in _export_error(tube)
+
+
+
+@test("cutting in another process gives the same result as cutting right here, and can be stopped")
+def test_background_cut():
+    from bl_ext.user_default.seams_to_fur.operators import cutting, jobs
+
+    mesh_obj = _grid()
+    _seam(mesh_obj, 0.05)
+    bpy.context.view_layer.update()
+    here = cutting.get_cut(bpy.context, mesh_obj)
+    cutting._cuts.clear()
+    steps = cutting.cut_steps(bpy.context, mesh_obj, True)
+    fraction, text = next(steps)
+    assert 0.0 <= fraction <= 1.0 and text
+    jobs.finish(steps)
+    assert mesh_obj.session_uid in cutting._cuts, "nothing was stored"
+    there = cutting.get_cut(bpy.context, mesh_obj)
+    assert there is not here and there.signature == here.signature
+    assert there.islands == here.islands and there.seam_runs == here.seam_runs
+
+    # Stopped halfway: the process is gone, and nothing was stored.
+    cutting._cuts.clear()
+    started = []
+    original = cutting.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        started.append(original(*args, **kwargs))
+        return started[-1]
+
+    cutting.subprocess.Popen = popen
+    try:
+        steps = cutting.cut_steps(bpy.context, mesh_obj, True)
+        next(steps)
+        steps.close()
+    finally:
+        cutting.subprocess.Popen = original
+    assert len(started) == 1 and started[0].poll() is not None, "still running"
+    assert not cutting._cuts
+
+
+@test("a mesh edited or undone while another process cuts it is cut again, not given the old result")
+def test_edit_during_background_cut():
+    from bl_ext.user_default.seams_to_fur.operators import cutting, jobs
+
+    mesh_obj = _grid()
+    curve = _seam(mesh_obj, 0.0)
+    bpy.context.view_layer.update()
+    steps = cutting.cut_steps(bpy.context, mesh_obj, True)
+    next(steps)
+    for v in curve.data.vertices:
+        v.co.x = 0.15
+    curve.data.update()
+    bpy.context.view_layer.update()
+    jobs.finish(steps)
+    cut = cutting._cuts[mesh_obj.session_uid]
+    assert cut.signature == cutting.current_signature(bpy.context, mesh_obj)
+    areas = sorted(i.area for i in cut.islands)
+    assert abs(areas[0] - 0.09) < 1e-3 and abs(areas[1] - 0.27) < 1e-3, areas
+
+    cutting._cuts.clear()
+    steps = cutting.cut_steps(bpy.context, mesh_obj, True)
+    next(steps)
+    bpy.data.objects.remove(mesh_obj, do_unlink=True)
+    try:
+        jobs.finish(steps)
+        raise AssertionError("expected an error")
+    except cutting.TopologyError as exc:
+        assert "removed" in str(exc)
+
+
+@test("seam tubes can't be selected, also those in older files")
+def test_tubes_not_selectable():
+    links = _modules()[2]
+    mesh_obj = _grid()
+    curve = _seam(mesh_obj, 0.0)
+    tube = links.tube_for(curve)
+    assert tube.hide_select and not curve.hide_select
+    tube.hide_select = False
+    tube.select_set(True)
+    links.migrate()
+    assert tube.hide_select and not tube.select_get()
 
 
 def run_all():

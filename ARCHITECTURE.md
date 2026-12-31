@@ -40,8 +40,9 @@ attaches itself to via the piece's stable uuid.
 Flattening is an explicit operator, never live, and runs in three stages
 (`operators/flatten.py`):
 
-1. **`_flatten_prepare`** (main thread) - gets the cut, syncs the piece list
-   to it, and takes the vertex/face lists of each outdated piece.
+1. **`_flatten_prepare`** (main thread) - gets the cut (made beforehand, see
+   below), syncs the piece list to it, and takes the vertex/face lists of each
+   outdated piece.
 2. **`_flatten_run_one`** (one call per piece, no bpy/bmesh access) - the BFF
    subprocess, then a uniform rescale so the flat area equals the 3D area,
    boundary-loop ordering, and matching BFF's output vertices back to their
@@ -59,16 +60,29 @@ Everything stored on a piece (`sample_point`, grain, seam partners,
 origin, so its position is entirely in the object's transform and survives a
 re-bake.
 
-With a UI, `seams_to_fur.flatten_all` runs stage 2 on a thread pool (up to 8
-workers) and waits in a modal timer, so Blender stays responsive and Esc
-cancels. Stage 1 still blocks, because it works on live bmesh data. Without
-an event loop (`blender --background`, so also the test suite) every stage
-runs synchronously. `flatten_piece` and `reset_placement` are always
-synchronous.
+**In the background.** The operators that can take long (`flatten_all`,
+`flatten_piece`, `reset_placement`, `show_preview`) are generators
+(`operators/jobs.py`). Clicked in the UI, a modal timer resumes them a few
+times a second; meanwhile the panel is disabled except for progress and
+Cancel, and the add-on's other operators refuse to run. Called from a script
+(`bpy.ops...`, which executes rather than invokes) they run to the end before
+returning. What they wait for:
+
+- The cut, nearly all of the time, runs in a second Blender process
+  (`cut_worker.py`). It is pure Python, so a thread would fight the UI over
+  the interpreter lock, and a process can be killed. `_job_for` puts
+  everything it needs in plain data, and `geometry/cut_job.py` does the work,
+  the same code as when it's done in place. If the mesh changed meanwhile, it
+  is cut again.
+- BFF, on a thread pool (up to 8 workers).
+- Regrowing the fur, if that preview is on screen, has to be on the main
+  thread, so it's done a few pieces at a time. By then the pieces are
+  flattened, so it can't be cancelled.
+
+Cancelling closes the generator, whose `finally` blocks stop what it started.
 
 Only pieces whose shape changed since they were last flattened are sent to
-BFF. Run synchronously, the example mesh used throughout development
-(`hood.001`, ~27 pieces) takes roughly 45 seconds from scratch.
+BFF. A 33-piece head takes about 15 seconds from scratch.
 
 **One cut, shared.** `cutting.get_cut` is the only place the mesh is cut. The
 result is kept for the session, keyed by a signature: a hash of the evaluated
@@ -97,6 +111,8 @@ system reads from:
 | `color` | Per-piece color, RGBA. |
 | `grain_direction`, `grain_anchor`, `has_grain_direction` | Local-space (on the *curved* source mesh) tangent direction + the surface point it was set from. |
 | `fur_length` | Per-piece fur/hair length. |
+| `edit_color`, `edit_offset_mm`, `edit_fur_length_mm`, `edit_grain_direction` | What the panel shows. They read this piece's value, but setting one applies to the whole selection (see `selection.py`). |
+| `area` | Of the curved piece; helps find its mirror image. |
 | `sample_point` | A stable 3D reference point for this island, used only for identity-matching across re-bakes. |
 | `seam_partners` | Which *other* pieces this one shares a sewn boundary with, and the actual 3D points along each shared run - see "Notches" below. |
 
@@ -104,7 +120,7 @@ A few settings live on the source object itself rather than per piece:
 `seams_to_fur_thickness_mm` (shells the surface outward along its normals by
 the full amount before cutting), `seams_to_fur_placement_mode` (grid, or each
 piece at its original 3D position), `seams_to_fur_auto_color`,
-`seams_to_fur_grain_mirror_edit`, `seams_to_fur_preview_mode`, the active
+`seams_to_fur_mirror_selection`, `seams_to_fur_preview_mode`, the active
 piece index, and `seams_to_fur_cut_signature` (of the cut the piece list was
 last synced to).
 
@@ -152,10 +168,17 @@ a Python `set` of BMesh elements where order can affect the result.
     it, inserting real vertices where it crosses an edge. The cut is marked
     in an edge layer (`SEAM_LAYER`), not a list of edges, because only a
     layer value is inherited by both halves when a later seam splits an edge.
-  - `islands.py` - flood-fill into islands → topology validation →
+  - `cut_job.py` - all of the above from plain data to plain data, so another
+    process can do it.
+  - `islands.py` - flood-fill into islands →
     piece-to-piece adjacency (`find_seam_partners`). Islands too small to be
     intentional are folded into a neighbor, and vertices along a dart are
     duplicated so it can open.
+  - `holes.py` - decides whether an island can be flattened, and covers its
+    holes with a triangulated patch so that it's a disk; `flatten.py` drops the
+    patch again. BFF can fill holes itself, but only with a fan around the
+    center, which warps everything around a hole that isn't roundish. Darts
+    that run off a hole are closed first.
   - `flat_map.py` - `FlatMap`, from a point or direction on the curved model
     to the same one on a flattened piece: a BVH over the flat mesh with each
     vertex at its *pre-flatten* position. Used by grain arrows, fur, notches
@@ -203,6 +226,11 @@ a Python `set` of BMesh elements where order can affect the result.
   - `cutting.py`, `pieces.py` - see "One cut, shared", "Piece identity" and
     "Outdated pieces" above.
   - `flatten.py` - the flatten operators.
+  - `jobs.py` - running long operators in the background; see above.
+  - `selection.py` - which pieces an edit applies to: those selected in the
+    viewport (the list's checkboxes are the same selection), or else the
+    active one, plus their mirror images with Mirror Selection on. A mirror
+    image is the piece closest to the reflected position and size.
   - `target.py` - resolves "the source mesh the active object belongs to"
     - clicking a flattened piece, a 3D preview object, or the base
       mesh itself should all control the same N-panel, so every operator
@@ -212,7 +240,9 @@ a Python `set` of BMesh elements where order can affect the result.
     curved position, shown instead of the base mesh and seam tubes. Color,
     distortion and fur are modes of the same objects: `show_preview` updates
     only the objects whose island changed, then sets the materials. Parts
-    that aren't in the piece list yet are shown in gray.
+    that aren't in the piece list yet are shown in gray, and pieces that
+    can't be flattened in magenta: bad topology is known when the object is
+    built (`PROBLEM_PROP`), other failures from the piece's `error_message`.
   - `distortion.py` - the distortion mode. Compares the area of each flat
     face with the matching face of the 3D object, so it needs flattened
     pieces but never runs BFF itself. Values are smoothed to vertices (raw
@@ -221,8 +251,7 @@ a Python `set` of BMesh elements where order can affect the result.
     the N-panel legend reads directly off the material, so the two can't
     drift apart.
   - `color.py` - per-piece materials and swatches.
-  - `grain.py` - the click-drag grain-direction tool (with mirror-piece
-    editing) and its arrow meshes (a real cylinder+cone, not a beveled
+  - `grain.py` - the click-drag grain-direction tool and its arrow meshes (a real cylinder+cone, not a beveled
     curve - see `_place_arrow` for why).
   - `fur.py` - the hair particle systems of the fur mode. They live on the
     3D piece objects, not the source mesh: that may have no usable UV map, a
@@ -312,8 +341,8 @@ N").
 `tests/unit/` is plain `pytest` over the bpy-free modules. `tests/headless/`
 runs inside `blender --background` against the *installed* extension, so
 rebuild and reinstall before running it. Nothing automated covers the modal
-paths (drawing seams, dragging grain, the threaded `flatten_all`) end to end;
-the thread-pool test drives the flatten stages directly.
+paths (drawing seams, dragging grain, a background `flatten_all`) end to end;
+tests drive the cutting process and the flatten stages directly.
 `test_regressions.py` covers the bugs from the 2026-12-27 review.
 
 ## Known rough edges / deliberately deferred

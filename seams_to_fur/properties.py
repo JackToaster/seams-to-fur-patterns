@@ -235,6 +235,80 @@ class SeamsToFurPieceSettings(PropertyGroup):
         soft_max=0.3,
         update=_update_fur_length,
     )
+    area: FloatProperty(
+        name="Area", description="Of the curved piece, with the object's scale applied (0 if not known yet)"
+    )
+    selected_in_list: BoolProperty(
+        description="Selected, but without an object that could be selected instead - see operators.selection",
+        options={"HIDDEN"},
+    )
+
+    # --- What the panel edits ---
+    # Each changes all pieces that are selected (operators.selection.targets).
+    def _edit(self, name, value):
+        from .operators import selection
+
+        for piece in selection.targets(bpy.context, self.id_data, self):
+            setattr(piece, name, value)
+
+    def _set_edit_color(self, value):
+        from .operators import color, selection
+
+        self._edit("color", value)
+        for piece in selection.targets(bpy.context, self.id_data, self):
+            color.get_or_create_piece_material(piece)
+
+    edit_color: FloatVectorProperty(
+        name="Color",
+        description="Color of the selected pieces",
+        subtype="COLOR",
+        size=4,
+        min=0.0,
+        max=1.0,
+        get=lambda self: tuple(self.color),
+        set=_set_edit_color,
+    )
+    edit_offset_mm: FloatProperty(
+        name="Offset (mm)",
+        description="Seam allowance of the selected pieces: grow (positive) or shrink (negative) their outline",
+        soft_min=-50.0,
+        soft_max=50.0,
+        get=lambda self: self.offset_mm,
+        set=lambda self, value: self._edit("offset_mm", value),
+    )
+
+    def _get_edit_fur_length(self):
+        return self.fur_length * (bpy.context.scene.unit_settings.scale_length or 1.0) * 1000.0
+
+    def _set_edit_fur_length(self, value):
+        self._edit("fur_length", value / 1000.0 / (bpy.context.scene.unit_settings.scale_length or 1.0))
+
+    edit_fur_length_mm: FloatProperty(
+        name="Fur Length (mm)",
+        description="Fur length of the selected pieces, in millimeters",
+        min=0.1,
+        soft_max=150.0,
+        precision=1,
+        step=100,
+        get=_get_edit_fur_length,
+        set=_set_edit_fur_length,
+    )
+
+    def _set_edit_grain_direction(self, value):
+        from .operators import grain
+
+        grain.set_directions(bpy.context, self.id_data, self, value)
+
+    edit_grain_direction: FloatVectorProperty(
+        name="Grain Direction",
+        description=(
+            "Grain direction of the selected pieces that have one, in the mesh's own axes. "
+            "Drag across a piece with Set Grain Direction to give it one"
+        ),
+        size=3,
+        get=lambda self: tuple(self.grain_direction),
+        set=_set_edit_grain_direction,
+    )
     seam_allowance: CollectionProperty(type=SeamsToFurEdgeAllowance)
     seam_partners: CollectionProperty(type=SeamsToFurSeamPartner)
 
@@ -254,12 +328,22 @@ def _update_auto_color(self, context):
         color.sync_piece_colors(self)
 
 
+def _set_list_index(self, value):
+    from .operators import selection
+
+    selection.activate(bpy.context, self, value)
+
+
 def register():
     for cls in _classes:
         bpy.utils.register_class(cls)
 
     bpy.types.Object.seams_to_fur_pieces = CollectionProperty(type=SeamsToFurPieceSettings)
     bpy.types.Object.seams_to_fur_active_piece_index = IntProperty(default=0)
+    # The same for the list in the panel: clicking a row also selects the piece.
+    bpy.types.Object.seams_to_fur_list_index = IntProperty(
+        get=lambda self: self.seams_to_fur_active_piece_index, set=_set_list_index
+    )
     # cutting.compute_signature of the cut the piece list was last synced
     # to. If it no longer matches, any piece may be outdated.
     bpy.types.Object.seams_to_fur_cut_signature = StringProperty(options={"HIDDEN"})
@@ -280,12 +364,11 @@ def register():
         min=0.0,
         soft_max=20.0,
     )
-    bpy.types.Object.seams_to_fur_grain_mirror_edit = BoolProperty(
-        name="Mirror Edit",
+    bpy.types.Object.seams_to_fur_mirror_selection = BoolProperty(
+        name="Mirror Selection",
         description=(
-            "When setting grain direction, also mirror the same direction "
-            "onto whichever piece sits at the click point's reflection "
-            "across the Mirror modifier plane"
+            "Apply every change to the selected pieces' mirror images as well, across the plane "
+            "of the mesh's Mirror modifier. A grain direction is mirrored too"
         ),
         default=False,
     )
@@ -371,10 +454,11 @@ def unregister():
     del bpy.types.Object.seams_to_fur_placement_mode
     del bpy.types.Object.seams_to_fur_show_fur_colors
     del bpy.types.Object.seams_to_fur_auto_color
-    del bpy.types.Object.seams_to_fur_grain_mirror_edit
+    del bpy.types.Object.seams_to_fur_mirror_selection
     del bpy.types.Object.seams_to_fur_thickness_mm
     del bpy.types.Object.seams_to_fur_preview_mode
     del bpy.types.Object.seams_to_fur_cut_signature
+    del bpy.types.Object.seams_to_fur_list_index
     del bpy.types.Object.seams_to_fur_active_piece_index
     del bpy.types.Object.seams_to_fur_pieces
 

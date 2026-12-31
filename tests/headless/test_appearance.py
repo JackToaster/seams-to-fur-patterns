@@ -164,7 +164,7 @@ def pytest_approx(value, tol=1e-5):
 def test_grain_direction_click_pick_and_mirror():
     _clean_scene()
     mesh_obj = _mirrored_plane_two_pieces()
-    mesh_obj.seams_to_fur_grain_mirror_edit = True
+    mesh_obj.seams_to_fur_mirror_selection = True
 
     from bl_ext.user_default.seams_to_fur.operators import grain
     from mathutils import Vector
@@ -416,7 +416,7 @@ def test_panel_syncs_active_piece_from_selection():
     bpy.context.view_layer.objects.active = sliced_obj
     mesh_obj.seams_to_fur_active_piece_index = 0  # start on a different piece than the one we're about to select
 
-    panels._sync_active_piece_from_selection(bpy.context, mesh_obj)
+    panels._on_active_object_change()
     assert mesh_obj.seams_to_fur_active_piece_index == 1, (
         "selecting piece 1's object in the viewport should select it in the Pieces list"
     )
@@ -424,7 +424,7 @@ def test_panel_syncs_active_piece_from_selection():
     # A manual list click (index changed without the active object
     # changing) must NOT get immediately overridden back on the next sync.
     mesh_obj.seams_to_fur_active_piece_index = 0
-    panels._sync_active_piece_from_selection(bpy.context, mesh_obj)
+    panels._on_active_object_change()
     assert mesh_obj.seams_to_fur_active_piece_index == 0, (
         "a manual list selection shouldn't be fought while the same viewport object stays active"
     )
@@ -833,8 +833,8 @@ def test_modes_share_objects():
 
     cutting._cuts.clear()
     cuts = []
-    original = cutting._make_cut
-    cutting._make_cut = lambda *args: cuts.append(1) or original(*args)
+    original = cutting.cut_job.run
+    cutting.cut_job.run = lambda *args: cuts.append(1) or original(*args)
     try:
         shown = []
         for mode in ("COLOR", "DISTORTION", "FUR", "COLOR"):
@@ -851,7 +851,7 @@ def test_modes_share_objects():
         assert all(names == shown[0] for names in shown) and len(shown[0]) == 2
         assert len(cuts) == 1, f"the mesh was cut {len(cuts)} times"
     finally:
-        cutting._make_cut = original
+        cutting.cut_job.run = original
 
 
 @test("toggle_preview only flips visibility; showing again rebuilds only what changed; clear deletes")
@@ -988,8 +988,8 @@ def test_one_cut():
     from bl_ext.user_default.seams_to_fur.operators import cutting
 
     cuts = []
-    original = cutting._make_cut
-    cutting._make_cut = lambda *args: cuts.append(1) or original(*args)
+    original = cutting.cut_job.run
+    cutting.cut_job.run = lambda *args: cuts.append(1) or original(*args)
     try:
         assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
         assert bpy.ops.seams_to_fur.sync_piece_colors() == {"FINISHED"}
@@ -1001,7 +1001,7 @@ def test_one_cut():
         assert bpy.ops.seams_to_fur.flatten_all() == {"FINISHED"}
         assert len(cuts) == 1
     finally:
-        cutting._make_cut = original
+        cutting.cut_job.run = original
 
 
 @test("rebuilding the 3D pieces while fur is shown brings the fur back intact")
@@ -1213,6 +1213,126 @@ def test_live_refresh_noop_when_fur_not_shown():
     from bl_ext.user_default.seams_to_fur.operators import fur
 
     fur.refresh_piece_fur_full(bpy.context, mesh_obj, piece)  # must not raise
+
+
+def _selection_modules():
+    from bl_ext.user_default.seams_to_fur.operators import links, selection
+
+    return links, selection
+
+
+@test("selection: list and viewport agree, ranges and Select All work, and clicking a row selects just that piece")
+def test_piece_selection():
+    links, selection = _selection_modules()
+    for preview_shown in (True, False):
+        _clean_scene()
+        mesh_obj = _mirrored_plane_two_pieces()
+        if preview_shown:
+            assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+        bpy.context.view_layer.objects.active = mesh_obj
+        a, b = (p.uuid for p in mesh_obj.seams_to_fur_pieces)
+        selected = lambda: selection.selected_uuids(bpy.context, mesh_obj)
+
+        mesh_obj.seams_to_fur_list_index = 0
+        assert mesh_obj.seams_to_fur_active_piece_index == 0 and selected() == {a}
+        assert bpy.ops.seams_to_fur.select_piece(index=1) == {"FINISHED"}
+        assert selected() == {a, b}
+        if preview_shown:
+            assert {o.get(links.PIECE_UUID_PROP) for o in bpy.context.selected_objects} >= {a, b}
+        assert bpy.ops.seams_to_fur.select_piece(index=1) == {"FINISHED"}
+        assert selected() == {a}
+        mesh_obj.seams_to_fur_list_index = 0
+        assert bpy.ops.seams_to_fur.select_piece(index=1, extend_range=True) == {"FINISHED"}
+        assert selected() == {a, b}
+        mesh_obj.seams_to_fur_list_index = 1
+        assert selected() == {b}
+        assert bpy.ops.seams_to_fur.select_all_pieces() == {"FINISHED"}
+        assert selected() == {a, b}
+
+
+@test("panel edits apply to every selected piece, while plain properties change just one")
+def test_edit_selection():
+    _links, selection = _selection_modules()
+    _clean_scene()
+    mesh_obj = _mirrored_plane_two_pieces()
+    mesh_obj.seams_to_fur_mirror_selection = False
+    first, second = mesh_obj.seams_to_fur_pieces
+    first.offset_mm = 3.0
+    assert second.offset_mm != 3.0
+
+    mesh_obj.seams_to_fur_list_index = 0
+    first.edit_offset_mm = 4.0
+    assert first.offset_mm == 4.0 and second.offset_mm != 4.0
+
+    selection.select(bpy.context, mesh_obj, {first.uuid, second.uuid})
+    first.edit_offset_mm = 5.0
+    first.edit_color = (0.25, 0.5, 0.75, 1.0)
+    first.edit_fur_length_mm = 40.0
+    for piece in (first, second):
+        assert piece.offset_mm == 5.0
+        assert tuple(piece.color) == (0.25, 0.5, 0.75, 1.0)
+        assert abs(piece.fur_length - 0.04) < 1e-6
+    assert abs(second.edit_fur_length_mm - 40.0) < 1e-3
+
+    # A row that isn't part of the selection is edited on its own.
+    selection.select(bpy.context, mesh_obj, {first.uuid})
+    second.edit_offset_mm = 7.0
+    assert first.offset_mm == 5.0 and second.offset_mm == 7.0
+
+
+@test("Mirror Selection applies every setting to the piece on the other side, with the grain direction mirrored")
+def test_mirror_selection():
+    _links, selection = _selection_modules()
+    _clean_scene()
+    mesh_obj = _mirrored_plane_two_pieces()
+    first, second = mesh_obj.seams_to_fur_pieces
+    assert selection.partners(mesh_obj) == {first.uuid: second.uuid, second.uuid: first.uuid}
+    for piece in (first, second):
+        piece.has_grain_direction = True
+    mesh_obj.seams_to_fur_mirror_selection = True
+    mesh_obj.seams_to_fur_list_index = 0
+
+    first.edit_offset_mm = 6.0
+    first.edit_color = (0.5, 0.25, 0.75, 1.0)
+    assert bpy.ops.seams_to_fur.set_fur_length(length_m=0.012) == {"FINISHED"}
+    first.edit_grain_direction = (0.6, 0.8, 0.0)
+    assert second.offset_mm == 6.0 and tuple(second.color) == (0.5, 0.25, 0.75, 1.0)
+    assert abs(second.fur_length - 0.012) < 1e-6
+    for got, expected in zip(second.grain_direction, (-0.6, 0.8, 0.0)):
+        assert abs(got - expected) < 1e-5, tuple(second.grain_direction)
+
+    assert bpy.ops.seams_to_fur.reset_grain_direction() == {"FINISHED"}
+    assert not first.has_grain_direction and not second.has_grain_direction
+
+    mesh_obj.modifiers.clear()
+    assert selection.partners(mesh_obj) == {} and len(selection.targets(bpy.context, mesh_obj)) == 1
+
+
+@test("set_grain_direction: a drag on one selected piece sets the others too, mirrored on the other side")
+def test_grain_drag_on_selection():
+    import types
+
+    from bl_ext.user_default.seams_to_fur.operators import grain
+    from mathutils import Vector
+
+    _links, selection = _selection_modules()
+    for mirror in (False, True):
+        _clean_scene()
+        mesh_obj = _mirrored_plane_two_pieces()
+        mesh_obj.seams_to_fur_mirror_selection = mirror
+        assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+        first, second = mesh_obj.seams_to_fur_pieces
+        # With mirroring, selecting one is enough.
+        selection.select(bpy.context, mesh_obj, {first.uuid} if mirror else {first.uuid, second.uuid})
+
+        op = types.SimpleNamespace(mesh_obj=mesh_obj, piece=first, mirror_piece=None)
+        OpCls = grain.SEAMS_TO_FUR_OT_set_grain_direction
+        OpCls._build_bvhs(op, bpy.context)
+        changed = OpCls._apply_to_rest(op, bpy.context, Vector((0.6, 0.8, 0.0)))
+        assert [p.uuid for p in changed] == [second.uuid] and second.has_grain_direction
+        expected = (-0.6 if mirror else 0.6, 0.8, 0.0)
+        assert all(abs(a - b) < 1e-5 for a, b in zip(second.grain_direction, expected)), tuple(second.grain_direction)
+        assert (Vector(second.grain_anchor) - Vector(second.sample_point)).length < 1e-4
 
 
 def run_all():

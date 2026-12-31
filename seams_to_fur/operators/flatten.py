@@ -1,6 +1,5 @@
 import concurrent.futures
 import math
-import traceback
 
 import bpy
 from bpy.types import Operator
@@ -9,12 +8,13 @@ from mathutils import Matrix, Vector
 from ..backends import bff
 from ..geometry import (
     boundary,
+    holes,
     islands,
     layout,
     polygon_offset,
 )
 from ..geometry.flat_map import ORIGINAL_POSITION
-from . import cutting, links, pieces, preview, target
+from . import cutting, jobs, links, pieces, preview, target
 from .links import PATTERN_COLLECTION_PREFIX
 
 
@@ -124,19 +124,27 @@ def _remove_cut_line(mesh_obj, piece):
     piece.cut_line_object = ""
 
 
-def _update_cut_line(context, mesh_obj, piece, flat_obj, boundary_loop_2d):
-    """The cut line shown in the viewport. Exports compute their own from
+def _update_cut_line(context, mesh_obj, piece, flat_obj):
+    """The cut line shown in the viewport, one spline for the outline and one
+    for each hole big enough for the allowance. Exports compute their own from
     the piece's boundary - see export_common."""
     if piece.offset_mm == 0.0:
         _remove_cut_line(mesh_obj, piece)
         return
 
     offset_units = piece.offset_mm / 1000.0 / cutting.unit_scale(context)
+    points = [(v.co.x, v.co.y) for v in flat_obj.data.vertices]
     try:
-        offset_points = polygon_offset.offset_polygon(boundary_loop_2d, offset_units)
-    except polygon_offset.OffsetError as exc:
+        outline, hole_loops = boundary.outline_and_holes([list(p.vertices) for p in flat_obj.data.polygons], points)
+        lines = [polygon_offset.offset_polygon([points[i] for i in outline], offset_units)]
+    except (polygon_offset.OffsetError, boundary.BoundaryError) as exc:
         _remove_cut_line(mesh_obj, piece)  # rather than show an outdated one
         raise RuntimeError(f"Piece '{piece.name}': {exc}") from exc
+    for hole in hole_loops:
+        try:
+            lines.append(polygon_offset.offset_hole([points[i] for i in hole], offset_units))
+        except polygon_offset.OffsetError:
+            pass  # exporting warns about it
 
     curve_obj = links.cut_line(mesh_obj, piece)
     if curve_obj is not None:
@@ -149,11 +157,12 @@ def _update_cut_line(context, mesh_obj, piece, flat_obj, boundary_loop_2d):
         curve_obj = bpy.data.objects.new(curve_name, curve_data)
         links.get_or_create_collection(context, PATTERN_COLLECTION_PREFIX, mesh_obj).objects.link(curve_obj)
 
-    spline = curve_data.splines.new(type="POLY")
-    spline.points.add(len(offset_points) - 1)
-    for i, (x, y) in enumerate(offset_points):
-        spline.points[i].co = (x, y, 0.0, 1.0)
-    spline.use_cyclic_u = True
+    for line in lines:
+        spline = curve_data.splines.new(type="POLY")
+        spline.points.add(len(line) - 1)
+        for i, (x, y) in enumerate(line):
+            spline.points[i].co = (x, y, 0.0, 1.0)
+        spline.use_cyclic_u = True
 
     curve_obj.parent = flat_obj
     piece.cut_line = curve_obj
@@ -167,10 +176,8 @@ def refresh_cut_line(context, mesh_obj, piece):
     if flat_obj is None:
         return
     try:
-        loop = boundary.ordered_boundary_loop([list(p.vertices) for p in flat_obj.data.polygons])
-        points = [flat_obj.data.vertices[i].co for i in loop]
-        _update_cut_line(context, mesh_obj, piece, flat_obj, [(p.x, p.y) for p in points])
-    except (RuntimeError, boundary.BoundaryError) as exc:
+        _update_cut_line(context, mesh_obj, piece, flat_obj)
+    except RuntimeError as exc:
         piece.error_message = str(exc)
     else:
         # A piece that isn't outdated flattened fine, so the only thing its
@@ -203,11 +210,9 @@ def _flatten_prepare(context, mesh_obj, piece_uuids):
             continue
         piece.error_message = ""
         island = cut.islands[piece.piece_id]
-        try:
-            islands.validate_disk_topology(island.faces)
-        except islands.TopologyError as exc:
-            _mark_failed(piece, str(exc))
-            errors.append(f"Piece '{piece.name}': {exc}")
+        if island.problem:
+            _mark_failed(piece, island.problem)
+            errors.append(f"Piece '{piece.name}': {island.problem}")
             continue
         pending.append((piece.uuid, piece.name, island.verts, island.faces))
 
@@ -230,32 +235,61 @@ def _mark_failed(piece, message):
 
 
 def _mesh_from_state(state):
-    return next((o for o in bpy.data.objects if o.session_uid == state["mesh_uid"]), None)
+    return links.object_by_uid(state["mesh_uid"])
+
+
+def _flatten_disk(binary_path, verts, faces):
+    """bff.flatten_island, making sure that the result has the same faces."""
+    out_verts, out_faces = bff.flatten_island(binary_path, verts, faces)
+    if len(out_faces) == len(faces):
+        return out_verts, out_faces
+    # BFF tripped over its own triangulation. Give it a better one.
+    triangles = holes.triangulate(verts, faces)
+    out_verts, out_triangles = bff.flatten_island(binary_path, verts, triangles)
+    if len(out_triangles) != len(triangles):
+        raise bff.BFFError("BFF returned a different mesh than it was given")
+    flat = {i: out_verts[o] for out, triangle in zip(out_triangles, triangles) for o, i in zip(out, triangle)}
+    return [flat.get(i, (0.0, 0.0, 0.0)) for i in range(len(verts))], faces
 
 
 def _flatten_run_one(binary_path, verts_list, faces_local):
     """Stage 2, one piece: the BFF subprocess call plus all the pure-Python
-    post-processing around it (scale correction, boundary loop ordering,
-    orig-vertex reconciliation). Touches no bpy/bmesh data at all - just
+    post-processing around it (covering holes, scale correction,
+    orig-vertex reconciliation, finding the outline). Touches no bpy/bmesh data at all - just
     plain lists/tuples in, plain tuples out - which is what makes this the
     one piece of the pipeline safe to run on a background thread (see
-    SEAMS_TO_FUR_OT_flatten_all, which runs one of these per piece on a
+    _flatten_steps, which runs one of these per piece on a
     ThreadPoolExecutor instead of one at a time on the main thread).
 
-    Returns (out_verts, out_faces, loop_indices, orig_verts_3d,
-    boundary_loop_2d). Raises bff.BFFError or boundary.BoundaryError on
-    failure - the caller is responsible for turning that into a
+    Returns (out_verts, out_faces, outline, orig_verts_3d), with the holes
+    open again. Raises bff.BFFError, boundary.BoundaryError or
+    islands.TopologyError on failure - the caller is responsible for turning that into a
     piece.error_message (each of those touches bpy data, so must happen
     back on the main thread)."""
-    out_verts, out_faces = bff.flatten_island(binary_path, verts_list, faces_local)
+    hole_loops = holes.find_holes(verts_list, faces_local)
+    if hole_loops:
+        covered_verts, covered_faces = holes.cover(verts_list, faces_local, hole_loops)
+        out_verts, out_faces = _flatten_disk(binary_path, covered_verts, covered_faces)
+        # Drops the covers, which come last, and whatever only they used.
+        # From here on the vertices are numbered as in verts_list again.
+        flat = {i: out_verts[o] for out, face in zip(out_faces, faces_local) for o, i in zip(out, face)}
+        used = sorted(flat)
+        number = {old: new for new, old in enumerate(used)}
+        verts_list, out_verts = [verts_list[i] for i in used], [flat[i] for i in used]
+        out_faces = faces_local = [[number[i] for i in face] for face in faces_local]
+        hole_loops = [[number[i] for i in loop] for loop in hole_loops]
+    else:
+        out_verts, out_faces = _flatten_disk(binary_path, verts_list, faces_local)
 
     area_3d = sum(_face_area_3d(verts_list, f) for f in faces_local)
     area_2d = sum(_polygon_area_2d([out_verts[i] for i in f]) for f in out_faces)
     scale = math.sqrt(area_3d / area_2d) if area_2d > 1e-12 else 1.0
     out_verts = [(x * scale, y * scale, 0.0) for (x, y, _z) in out_verts]
 
-    loop_indices = boundary.ordered_boundary_loop(out_faces)
-    boundary_loop_2d = [(out_verts[i][0], out_verts[i][1]) for i in loop_indices]
+    if not all(math.isfinite(c) for v in out_verts for c in v):
+        raise bff.BFFError("BFF couldn't flatten this shape")
+    holes.check_scale(verts_list, out_verts, hole_loops)
+    outline, _holes = boundary.outline_and_holes(out_faces, out_verts)
 
     # BFF's out_verts/out_faces are NOT guaranteed to be verts_list/
     # faces_local 1:1 by index - BFF's own internal mesh only keeps
@@ -273,14 +307,14 @@ def _flatten_run_one(binary_path, verts_list, faces_local):
             orig_by_out_index[out_i] = verts_list[orig_i]
     orig_verts_3d = [orig_by_out_index.get(i, (0.0, 0.0, 0.0)) for i in range(len(out_verts))]
 
-    return out_verts, out_faces, loop_indices, orig_verts_3d, boundary_loop_2d
+    return out_verts, out_faces, outline, orig_verts_3d
 
 
 def _run_piece(binary_path, verts_list, faces_local):
     """_flatten_run_one as a (result, error string) pair."""
     try:
         return _flatten_run_one(binary_path, verts_list, faces_local), None
-    except (bff.BFFError, boundary.BoundaryError) as exc:
+    except (bff.BFFError, boundary.BoundaryError, islands.TopologyError) as exc:
         return None, str(exc)
     except Exception as exc:
         # One bad piece must not take down the rest of the bake.
@@ -293,7 +327,7 @@ def _placements_for(context, mesh_obj, results, new_uuids):
     boundaries, occupied = [], []
     for piece in mesh_obj.seams_to_fur_pieces:
         if piece.uuid in results:
-            out_verts, _faces, loop, *_rest = results[piece.uuid]
+            out_verts, _faces, loop, _orig_verts = results[piece.uuid]
             cx, cy = _center_of(out_verts)
             boundaries.append((piece.uuid, [(out_verts[i][0] - cx, out_verts[i][1] - cy) for i in loop]))
         flat_obj = links.flat_object(mesh_obj, piece)
@@ -347,18 +381,15 @@ def _flatten_finish(context, state, piece_results):
     for piece in mesh_obj.seams_to_fur_pieces:
         if piece.uuid not in results:
             continue
-        out_verts, out_faces, loop_indices, orig_verts, _boundary_2d = results[piece.uuid]
+        out_verts, out_faces, _outline, orig_verts = results[piece.uuid]
         orig_verts = [tuple(state["to_local"] @ Vector(v)) for v in orig_verts]
 
         flat_obj = _build_or_update_flat_object(context, mesh_obj, piece, out_verts, out_faces, orig_verts)
         if piece.uuid in new_uuids:
             _place_new_flat_object(context, mesh_obj, piece, flat_obj, placements[piece.uuid])
 
-        verts = flat_obj.data.vertices
         try:
-            _update_cut_line(
-                context, mesh_obj, piece, flat_obj, [(verts[i].co.x, verts[i].co.y) for i in loop_indices]
-            )
+            _update_cut_line(context, mesh_obj, piece, flat_obj)
         except RuntimeError as exc:
             piece.error_message = str(exc)
             errors.append(str(exc))
@@ -370,31 +401,45 @@ def _flatten_finish(context, state, piece_results):
 
         piece.baked_island_hash = state["island_hashes"][piece.uuid]
 
-    preview.refresh_after_flatten(context, mesh_obj)
     return errors
 
 
-def _flatten_pieces(context, mesh_obj, piece_uuids, reset_placement=False):
-    """Synchronous, single-call convenience wrapper - runs stages 1-3 back
-    to back on the calling thread. What flatten_piece/reset_placement
-    (single-piece, already fast enough not to need the background path) use,
-    and what flatten_all itself falls back to in a headless/background
-    context (no window - so no event loop available to drive the async modal
-    path). Returns a list of errors."""
+def _flatten_steps(context, mesh_obj, piece_uuids, background, reset_placement=False):
+    """All three stages, as a generator for operators.jobs. Returns a list of
+    errors. With background, the main thread only does stage 1 without the cut
+    itself, and stage 3; Blender's data can't be touched from anywhere else."""
+    mesh_uid = mesh_obj.session_uid
     try:
+        bff.find_binary(_addon_dir())  # before a long cut for nothing
+        yield from cutting.cut_steps(context, mesh_obj, background)
+        mesh_obj = links.object_by_uid(mesh_uid)
         state = _flatten_prepare(context, mesh_obj, piece_uuids)
     except (bff.BFFError, islands.TopologyError) as exc:
         return [str(exc)]
     if reset_placement:
         state["reset_placement"] = set(piece_uuids)
-    piece_results = {
-        piece_uuid: _run_piece(state["binary_path"], verts_list, faces_local)
-        for piece_uuid, _piece_name, verts_list, faces_local in state["pending"]
-    }
-    return _flatten_finish(context, state, piece_results)
+
+    pending = state["pending"]
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(pending))))
+    try:
+        futures = {
+            piece_uuid: executor.submit(_run_piece, state["binary_path"], verts_list, faces_local)
+            for piece_uuid, _name, verts_list, faces_local in pending
+        }
+        while background and not all(future.done() for future in futures.values()):
+            done = sum(future.done() for future in futures.values())
+            yield done / len(futures), f"Flattening {done}/{len(futures)}"
+        results = {piece_uuid: future.result() for piece_uuid, future in futures.items()}
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    errors = _flatten_finish(context, state, results)
+    mesh_obj = _mesh_from_state(state)
+    if mesh_obj is not None:
+        yield from preview.refresh_after_flatten(context, mesh_obj, background)
+    return errors
 
 
-class SEAMS_TO_FUR_OT_flatten_piece(Operator):
+class SEAMS_TO_FUR_OT_flatten_piece(jobs.SteppedOperator, Operator):
     """Re-flatten the active pattern piece"""
 
     bl_idname = "seams_to_fur.flatten_piece"
@@ -404,158 +449,53 @@ class SEAMS_TO_FUR_OT_flatten_piece(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
-    def execute(self, context):
+    def steps(self, context, background):
         mesh_obj = target.resolve_mesh_obj(context)
-        if mesh_obj.seams_to_fur_active_piece_index >= len(mesh_obj.seams_to_fur_pieces):
+        piece_uuid = pieces.active_uuid(mesh_obj)
+        if piece_uuid is None:
             self.report({"ERROR"}, "No active piece selected")
             return {"CANCELLED"}
-        piece = mesh_obj.seams_to_fur_pieces[mesh_obj.seams_to_fur_active_piece_index]
-        # _flatten_pieces may rebuild seams_to_fur_pieces, which
-        # invalidates this reference - don't touch `piece` after the call.
-        piece_uuid, piece_name = piece.uuid, piece.name
-
-        errors = _flatten_pieces(context, mesh_obj, {piece_uuid})
+        name = mesh_obj.seams_to_fur_pieces[mesh_obj.seams_to_fur_active_piece_index].name
+        errors = yield from _flatten_steps(context, mesh_obj, {piece_uuid}, background)
         if errors:
             self.report({"ERROR"}, "; ".join(errors))
             return {"CANCELLED"}
-        self.report({"INFO"}, f"Flattened '{piece_name}'")
+        self.report({"INFO"}, f"Flattened '{name}'")
         return {"FINISHED"}
 
 
-class SEAMS_TO_FUR_OT_flatten_all(Operator):
-    """Re-flatten every piece that has changed since it was last flattened.
-
-    Interactively (a real window is available), stage 2 of the pipeline -
-    the per-piece BFF flattening, the one part that's genuinely independent
-    per piece and touches no bpy/bmesh data at all (see _flatten_run_one) -
-    runs on a background thread pool instead of one piece at a time on the
-    main thread, and a modal timer drives waiting for it instead of
-    blocking execute(), so Blender's UI (viewport redraws, other windows,
-    the Esc key) stays responsive for however long that takes. Stage 1
-    (the mesh cut) still runs synchronously up
-    front regardless: it touches live bmesh/bpy data, which Blender's
-    Python API isn't safe to touch from a background thread without a much
-    larger refactor - so on a very heavy mesh there's still a real pause
-    before the background part even starts.
-
-    In a headless/background context (no window - e.g. the test suite),
-    there's no event loop available to drive a modal timer at all, so this
-    falls back to running every stage synchronously and returning
-    immediately - identical in behavior/output to how this operator worked
-    before it grew the background-thread path."""
+class SEAMS_TO_FUR_OT_flatten_all(jobs.SteppedOperator, Operator):
+    """Re-flatten every piece that has changed since it was last flattened"""
 
     bl_idname = "seams_to_fur.flatten_all"
     bl_label = "Flatten All"
     bl_options = {"REGISTER", "UNDO"}
 
-    _timer = None
-    _executor = None
-    _futures = None  # list[(piece_uuid, Future)]
-    _state = None
-
     @classmethod
     def poll(cls, context):
-        return target.resolve_mesh_obj(context) is not None
+        return not jobs.busy() and target.resolve_mesh_obj(context) is not None
 
-    def execute(self, context):
+    def steps(self, context, background):
         mesh_obj = target.resolve_mesh_obj(context)
+        mesh_uid = mesh_obj.session_uid
+        errors = yield from _flatten_steps(context, mesh_obj, None, background)
 
-        # bpy.app.background, not context.window is None - confirmed live
-        # that -b/--background mode still has a (non-functional, no real
-        # display) Window object in the default startup file, so
-        # context.window is never actually None there; but there's no
-        # windowing event loop running to ever call modal() in that mode
-        # either, so a modal_handler_add()'d operator would just return
-        # RUNNING_MODAL and hang forever - bpy.app.background is the
-        # actual documented way to detect "no event loop available".
-        if bpy.app.background or context.window is None:
-            wm = context.window_manager
-            wm.progress_begin(0, 1)
-            try:
-                errors = _flatten_pieces(context, mesh_obj, None)
-            finally:
-                wm.progress_end()
-            return self._finish_report(mesh_obj, errors)
-
-        try:
-            self._state = _flatten_prepare(context, mesh_obj, None)
-        except (bff.BFFError, islands.TopologyError) as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        pending = self._state["pending"]
-
-        if not pending:
-            errors = _flatten_finish(context, self._state, {})
-            return self._finish_report(mesh_obj, errors)
-
-        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(pending)))
-        self._futures = [
-            (
-                piece_uuid,
-                self._executor.submit(_run_piece, self._state["binary_path"], verts_list, faces_local),
-            )
-            for piece_uuid, _name, verts_list, faces_local in pending
-        ]
-
-        wm = context.window_manager
-        wm.progress_begin(0, len(self._futures))
-        self._timer = wm.event_timer_add(0.05, window=context.window)
-        wm.modal_handler_add(self)
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context, event):
-        if event.type == "ESC":
-            self._cleanup(context)
-            self.report({"WARNING"}, "Flatten All cancelled")
-            return {"CANCELLED"}
-
-        if event.type != "TIMER":
-            return {"PASS_THROUGH"}
-
-        done_count = sum(1 for _uuid, future in self._futures if future.done())
-        context.window_manager.progress_update(done_count)
-        if done_count < len(self._futures):
-            return {"PASS_THROUGH"}
-
-        state = self._state
-        try:
-            piece_results = {piece_uuid: future.result() for piece_uuid, future in self._futures}
-            errors = _flatten_finish(context, state, piece_results)
-        except Exception as exc:
-            traceback.print_exc()
-            self.report({"ERROR"}, f"Flatten All failed: {exc}")
-            return {"CANCELLED"}
-        finally:
-            self._cleanup(context)
-        return self._finish_report(_mesh_from_state(state), errors)
-
-    def cancel(self, context):
-        self._cleanup(context)
-
-    def _cleanup(self, context):
-        context.window_manager.progress_end()
-        if self._timer is not None:
-            context.window_manager.event_timer_remove(self._timer)
-            self._timer = None
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
-            self._executor = None
-        self._futures = None
-        self._state = None
-
-    def _finish_report(self, mesh_obj, errors):
+        mesh_obj = links.object_by_uid(mesh_uid)
         n_pieces = len(mesh_obj.seams_to_fur_pieces) if mesh_obj is not None else 0
         if errors:
-            self.report({"ERROR"}, "; ".join(errors))
+            message = "; ".join(errors)
+            if mesh_obj is not None and any(pieces.has_failed(mesh_obj, p) for p in mesh_obj.seams_to_fur_pieces):
+                message += ". The 3D Preview shows failed pieces in magenta"
+            self.report({"ERROR"}, message)
             if len(errors) >= n_pieces:
                 return {"CANCELLED"}
         self.report({"INFO"}, f"Flattened {n_pieces - len(errors)}/{n_pieces} pieces")
         return {"FINISHED"}
 
 
-class SEAMS_TO_FUR_OT_reset_placement(Operator):
+class SEAMS_TO_FUR_OT_reset_placement(jobs.SteppedOperator, Operator):
     """Reset the active piece's flattened object back to the automatic grid layout"""
 
     bl_idname = "seams_to_fur.reset_placement"
@@ -565,16 +505,16 @@ class SEAMS_TO_FUR_OT_reset_placement(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
-    def execute(self, context):
+    def steps(self, context, background):
         mesh_obj = target.resolve_mesh_obj(context)
         piece_uuid = pieces.active_uuid(mesh_obj)
         if piece_uuid is None:
             self.report({"ERROR"}, "No active piece selected")
             return {"CANCELLED"}
 
-        errors = _flatten_pieces(context, mesh_obj, {piece_uuid}, reset_placement=True)
+        errors = yield from _flatten_steps(context, mesh_obj, {piece_uuid}, background, reset_placement=True)
         if errors:
             self.report({"ERROR"}, "; ".join(errors))
             return {"CANCELLED"}

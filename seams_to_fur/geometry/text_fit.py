@@ -8,6 +8,10 @@ here).
 
 import math
 
+from . import polygon_offset
+
+_SPOT_GRID = 24
+
 # Rough average glyph width as a fraction of font-size for a generic
 # sans-serif font, at the precision an SVG/DXF viewer's default font
 # renders text - not exact per-font metrics (nothing here has a font
@@ -31,22 +35,28 @@ def fit_font_size(text, available_width_mm, max_size_mm, min_size_mm):
     return max(min_size_mm, min(max_size_mm, fitted))
 
 
-def format_inches(value_inches):
-    """A real-world length in inches as a garment-industry-style fraction
-    string (e.g. 1", 1 1/2", 3/4") rounded to the nearest 1/16" - not a
-    decimal (e.g. "1.5in"), which isn't how a sewer/pattern-cutter reads
-    or marks a ruler."""
-    whole = int(value_inches)
-    remainder = value_inches - whole
-    sixteenths = round(remainder * 16)
-    if sixteenths >= 16:
-        whole += 1
-        sixteenths = 0
-    if sixteenths == 0:
-        return f'{whole}"' if whole > 0 else '0"'
+def clear_spot(boundary, holes, preferred, half_width):
+    """Where to center a label of that size on a piece with holes: preferred,
+    unless a hole is in the way there. Returns (point, half the width there
+    is room for)."""
 
-    divisor = math.gcd(sixteenths, 16)
-    num, den = sixteenths // divisor, 16 // divisor
-    if whole > 0:
-        return f'{whole} {num}/{den}"'
-    return f'{num}/{den}"'
+    def room(point):
+        if not polygon_offset.is_inside(point, boundary) or any(polygon_offset.is_inside(point, h) for h in holes):
+            return 0.0
+        return min(polygon_offset.distance_to_edge(point, loop) for loop in (boundary, *holes))
+
+    if all(
+        not polygon_offset.is_inside(preferred, h) and polygon_offset.distance_to_edge(preferred, h) >= half_width
+        for h in holes
+    ):
+        return preferred, half_width
+    xs, ys = zip(*boundary)
+    best = (0.0, 0.0, preferred)
+    for i in range(1, _SPOT_GRID):
+        for j in range(1, _SPOT_GRID):
+            point = (
+                min(xs) + (max(xs) - min(xs)) * i / _SPOT_GRID,
+                min(ys) + (max(ys) - min(ys)) * j / _SPOT_GRID,
+            )
+            best = max(best, (min(room(point), half_width), -math.dist(point, preferred), point))
+    return best[2], best[0] or half_width

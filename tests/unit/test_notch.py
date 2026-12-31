@@ -2,6 +2,8 @@ import math
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "seams_to_fur"))
 
 from export import notch
@@ -35,3 +37,18 @@ def test_no_cut_line_falls_back_to_short_outward_slit():
     start, end = notch.notch_slit((100.0, 50.0), (-1.0, 0.0), SQUARE, None)
     assert math.isclose(math.dist(start, end), notch.NOTCH_FALLBACK_LENGTH_MM)
     assert end[0] > 100.0
+
+
+def test_slit_on_a_hole_runs_into_the_hole():
+    hole = [(40.0, 40.0), (60.0, 40.0), (60.0, 60.0), (40.0, 60.0)]
+    cut = [(45.0, 45.0), (55.0, 45.0), (55.0, 55.0), (45.0, 55.0)]
+    piece = {"boundary_mm": SQUARE, "holes_mm": [{"boundary_mm": hole, "cut_line_mm": cut}]}
+    for perp in ((1.0, 0.0), (-1.0, 0.0)):
+        _, end = notch.slit_for(piece, {"point_mm": (40.0, 50.0), "perp": perp, "hole": 0})
+        assert end == pytest.approx((45.0, 50.0))
+
+
+def test_slit_never_crosses_a_small_hole():
+    hole = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]
+    _, end = notch.notch_slit((0.0, 1.0), (1.0, 0.0), hole, None, hole=True)
+    assert end == pytest.approx((1.0, 1.0))

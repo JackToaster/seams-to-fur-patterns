@@ -62,15 +62,3 @@ def resolve_piece_index(context, mesh_obj):
         if piece.uuid == piece_uuid:
             return i
     return None
-
-
-def selected_pieces(context, mesh_obj):
-    """The pieces an "apply to selection" button acts on: those whose 3D or
-    flattened object is selected in the viewport, or else the active piece
-    in the Pieces list."""
-    selected = {obj.get(PIECE_UUID_PROP) for obj in context.selected_objects} - {None, ""}
-    if selected:
-        return [p for p in mesh_obj.seams_to_fur_pieces if p.uuid in selected]
-    if 0 <= mesh_obj.seams_to_fur_active_piece_index < len(mesh_obj.seams_to_fur_pieces):
-        return [mesh_obj.seams_to_fur_pieces[mesh_obj.seams_to_fur_active_piece_index]]
-    return []

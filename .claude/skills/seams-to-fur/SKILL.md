@@ -21,8 +21,8 @@ add-on, screenshots), also follow the `blender` skill - its gotchas
 
 Seam curves (plain verts+edges mesh objects in "STF Seam Curves") -> cut the
 evaluated source mesh once -> flood-fill into islands (one per pattern **piece**)
--> flatten each with BFF (external `bff-command-line` subprocess, blocking,
-~45s for a ~27-piece model) -> one flat mesh object per piece at real-world mm scale
+-> flatten each with BFF (external `bff-command-line` subprocess;
+~15s in all for a 33-piece model) -> one flat mesh object per piece at real-world mm scale
 -> color/grain/fur/export all attach to pieces by a stable `uuid`.
 
 ## Data model (on the source mesh object)
@@ -39,7 +39,11 @@ evaluated source mesh once -> flood-fill into islands (one per pattern **piece**
 - Object-level: `seams_to_fur_active_piece_index`, `seams_to_fur_thickness_mm`
   (shells outward before cutting, for foam), `seams_to_fur_auto_color`,
   `seams_to_fur_placement_mode` (`GRID` | `ORIGIN`),
-  `seams_to_fur_grain_mirror_edit`.
+  `seams_to_fur_mirror_selection` (panel edits, swatches, fur presets, grain
+  drags and resets also apply to the mirror images).
+- Setting `piece.color`, `fur_length`, `offset_mm` or `grain_direction`
+  changes that piece only. The panel uses `piece.edit_*`, which apply to every
+  selected piece (`operators/selection.py`).
 - Operators resolve their target via `operators/target.resolve_mesh_obj`:
   the active object, or the source mesh a selected preview/flat piece/seam
   curve points back to. **Make the source mesh active** before calling ops
@@ -67,9 +71,16 @@ evaluated source mesh once -> flood-fill into islands (one per pattern **piece**
 | `flatten_all`, `flatten_piece` | Flatten outdated pieces / the active piece. Raises RuntimeError with per-piece reasons on topology failure. |
 | `reset_placement` | Undo manual moves of a flat piece. |
 | `show_preview(mode=, fur_density=4000)` / `toggle_preview` / `clear_preview` | One set of 3D piece objects; `mode=` `COLOR` \| `DISTORTION` (needs flattened pieces) \| `FUR` (hair per piece). Showing one updates it if needed. |
-| `apply_swatch_color`, `sync_piece_colors`, `set_fur_length(length_m=)` | Act on the active piece, or every piece whose object is selected. |
+| `apply_swatch_color`, `sync_piece_colors`, `set_fur_length(length_m=)` | Act on every selected piece, or the active one if none is, plus their mirror images with Mirror Selection on. |
+| `select_piece(index=, extend_range=)`, `select_all_pieces` | The list's checkboxes; the same thing as selecting the pieces' objects. |
+| `cancel` | Stops a running background operation. |
 | `set_grain_direction` (modal drag), `reset_grain_direction`, `reset_all_grain_directions`, `toggle_grain_arrows` | |
 | `export_svg(filepath=, seam_allowance_mm=)`, `export_dxf(...)` | `seam_allowance_mm` only fills in pieces whose own `offset_mm` is 0 - never overrides a set one. Needs METRIC (or NONE) scene units. **Raises if any piece is outdated or failed to flatten** - run `flatten_all` first. |
+
+Clicked in the UI, `flatten_*`, `reset_placement` and `show_preview` run in
+the background. Called as `bpy.ops.seams_to_fur.flatten_all()` they block until
+done; pass `"INVOKE_DEFAULT"` for the background version, and wait until
+`operators.jobs.busy()` is false.
 
 ## Scripting a pattern (headless or via MCP)
 
@@ -101,11 +112,14 @@ joined to it; one that stops further short stays a dart.
 
 ## Cutting limitations (learned the hard way)
 
-Every piece must flatten as a **topological disc**. Errors like "Island is
-not a single disk (Euler characteristic 0)", "has no boundary", or
-"non-manifold edge (shared by N faces)" mean the seam layout, not BFF:
+Every piece must flatten as a **topological disc, possibly with holes**
+(`geometry/holes.py` covers those while flattening). Errors like "more of a
+tube than a flat piece with a hole", "has a cut inside it that doesn't reach
+its edge", "has a handle", "has no boundary" or "non-manifold edge" mean the
+seam layout, not BFF. `show_preview` shows such pieces in magenta:
 
-1. **Tubes need at least one lengthwise seam.** One is enough to flatten, but
+1. **Tubes need at least one lengthwise seam** (a hole may not end up under
+   60% of its real size, `MIN_HOLE_SCALE`). One is enough to flatten, but
    that seam gets no notches or partner labels (both sides are the same
    piece), and shapes that aren't close to a cylinder distort less as two
    gores (front + back halves).
@@ -129,6 +143,8 @@ stroke color**, imports `<g>` as draggable groups, and can't import
 - Palette colors: `#000000` (00) cut line + notch slits, `#0000FF` (01) sew
   line, `#FF0000` (02) grain arrow + all text, `#808080` (16) sheet frames
   (user disables output). A piece with no allowance draws its outline black.
+  Holes follow the same colors; an allowance makes a hole's cut line smaller
+  than its sew line, and one too small for that is only marked, with a warning.
 - Text as single-stroke vector paths (`export/stroke_font.py`, uppercase,
   distinct 6/9, slashed 0). Seam-partner numbers always read upright and
   are underlined.

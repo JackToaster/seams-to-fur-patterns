@@ -12,7 +12,7 @@ import bpy
 from bpy.props import FloatVectorProperty
 from bpy.types import Operator
 
-from . import links, target
+from . import jobs, links, selection, target
 
 # Golden-ratio conjugate: stepping hue by this amount keeps consecutive hues
 # maximally spread around the wheel regardless of how many pieces there are
@@ -72,7 +72,7 @@ class SEAMS_TO_FUR_OT_sync_piece_colors(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
@@ -104,11 +104,11 @@ class SEAMS_TO_FUR_OT_apply_swatch_color(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        pieces = target.selected_pieces(context, mesh_obj)
+        pieces = selection.targets(context, mesh_obj)
         if not pieces:
             self.report(
                 {"ERROR"},

@@ -132,9 +132,10 @@ def _on_face(face, p, tol=1e-4):
     computed in the face's own 2D basis - which has no such failure mode:
     a point genuinely far from a small face's footprint always ends up with
     a strongly negative margin, by construction."""
-    if _face_2d_margin(face, p) < 0.0:
+    # The cheap half first: a full-mesh scan calls this for every face.
+    if abs((p - face.verts[0].co).dot(face.normal)) > tol:
         return False
-    return abs((p - face.verts[0].co).dot(face.normal)) <= tol
+    return _face_2d_margin(face, p) >= 0.0
 
 
 def _is_degenerate(face):
@@ -330,6 +331,33 @@ def _find_exit(face, p_from, p_to, skip_edge=None):
     return best[1], best[2]
 
 
+def _split_shared_face(v1, v2, clearance):
+    """Connects two vertices of the same face by splitting just that face.
+    Returns the new edge, or None if it isn't as simple as that: no face or
+    several in common, or a split that would leave one side without area.
+
+    bmesh.ops.connect_vert_pair does this too, and copes with everything
+    else, but goes over the whole mesh every time - for nearly every step of
+    every seam, which used to be half of the time cutting took."""
+    shared = [f for f in v1.link_faces if v2 in f.verts]
+    if len(shared) != 1:
+        return None
+    face = shared[0]
+    direction = v2.co - v1.co
+    length = direction.length
+    if length <= clearance or _is_degenerate(face):
+        return None
+    across = face.normal.cross(direction / length)
+    verts = list(face.verts)
+    start, end = verts.index(v1), verts.index(v2)
+    for first, last, side in ((start, end, -1.0), (end, start, 1.0)):
+        between = verts[first + 1 : last] if first < last else verts[first + 1 :] + verts[:last]
+        if not between or any((v.co - v1.co).dot(across) * side <= clearance for v in between):
+            return None
+    _new_face, loop = bmesh.utils.face_split(face, v1, v2)
+    return loop.edge
+
+
 def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
     """Cuts bm's faces exactly along points (Vectors in bm's local space,
     already resampled and surface-projected - see geometry.curve_display),
@@ -471,6 +499,10 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
         existing = next((e for e in v1.link_edges if v2 in e.verts), None)
         if existing is not None:
             existing[seam_layer] = 1
+            return
+        split = _split_shared_face(v1, v2, merge_dist)
+        if split is not None:
+            split[seam_layer] = 1
             return
         edges = bmesh.ops.connect_vert_pair(bm, verts=[v1, v2])["edges"]
         for edge in edges:

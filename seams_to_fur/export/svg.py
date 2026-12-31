@@ -86,8 +86,8 @@ def build_svg(pieces, margin_mm=10.0, sheets=None):
     Each piece is one <g id="piece-N" data-name="..."> containing, by
     LightBurn layer (stroke color - see LAYER_COLORS): its sew line (or,
     with no seam allowance, its outline drawn as the cut line instead,
-    since then it *is* what gets cut), its seam-allowance cut line and
-    notch slits (cut from the sew line out to the cut line - see
+    since then it *is* what gets cut), its seam-allowance cut line, the same
+    two lines for each hole (holes_mm), and notch slits (cut from the sew line out to the cut line - see
     export/notch), and its grain arrow, title, and seam-partner labels
     (mark). Seam-partner labels are always laid out reading upright and
     underlined, so 6/9-style numbers stay unambiguous however the piece
@@ -220,8 +220,16 @@ def build_svg(pieces, margin_mm=10.0, sheets=None):
                 f'fill="none" stroke="{LAYER_COLORS["cut"]}" stroke-width="0.3" />'
             )
 
+        for hole in p.get("holes_mm", []):
+            for line, color, width in (("boundary_mm", outline_color, 0.2), ("cut_line_mm", LAYER_COLORS["cut"], 0.3)):
+                if hole[line]:
+                    parts.append(
+                        f'<polygon points="{_polyline_points_attr([to_svg(pt) for pt in hole[line]])}" '
+                        f'fill="none" stroke="{color}" stroke-width="{width}" />'
+                    )
+
         for notch in p.get("notches_mm", []):
-            start, end = notch_geom.notch_slit(notch["point_mm"], notch["perp"], boundary_mm, cut_line_mm)
+            start, end = notch_geom.slit_for(p, notch)
             (x1, y1), (x2, y2) = to_svg(start), to_svg(end)
             parts.append(
                 f'<line x1="{x1:.4f}" y1="{y1:.4f}" x2="{x2:.4f}" y2="{y2:.4f}" '

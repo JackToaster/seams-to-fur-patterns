@@ -1,3 +1,5 @@
+import textwrap
+
 import bpy
 import bpy.utils.previews
 from bpy.app.handlers import persistent
@@ -5,7 +7,7 @@ from bpy.types import Panel, UIList
 
 from ..backends import bff
 from ..fur_colors import FUR_COLOR_SWATCHES
-from ..operators import cutting, distortion, grain, links, pieces, preview, target
+from ..operators import cutting, distortion, grain, jobs, links, pieces, preview, selection, target
 
 
 # Session-only cache (not scene data) of the last active object we synced
@@ -74,7 +76,15 @@ def _sync_active_piece_from_selection(context, mesh_obj):
     3D preview hides the base mesh, and context.active_object
     then goes None even though the view layer's active pointer still holds
     it - see that function's docstring)."""
-    _sync_from_object(context, target.view_layer_active(context))
+    raw_obj = target.view_layer_active(context)
+    # Nothing can be written while drawing.
+    if (raw_obj.name if raw_obj is not None else None) != _last_synced_object_name:
+        if not bpy.app.timers.is_registered(_sync_later):
+            bpy.app.timers.register(_sync_later, first_interval=0.0)
+
+
+def _sync_later():
+    _on_active_object_change()
 
 
 def _on_active_object_change():
@@ -134,13 +144,17 @@ def _draw_preview(layout, obj, signature):
 class SEAMS_TO_FUR_UL_pieces(UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         row = layout.row(align=True)
-        row.prop(item, "name", text="", emboss=False, icon="MESH_DATA")
+        selected = item.uuid in selection.selected_uuids(context, data)
+        row.operator(
+            "seams_to_fur.select_piece", text="", emboss=False, icon="CHECKBOX_HLT" if selected else "CHECKBOX_DEHLT"
+        ).index = index
+        row.prop(item, "name", text="", emboss=False)
         if item.error_message:
             row.label(text="", icon="ERROR")
         elif pieces.is_outdated(data, item):
             row.label(text="", icon="FILE_REFRESH")
-        row.prop(item, "offset_mm", text="")
-        row.prop(item, "color", text="")
+        row.prop(item, "edit_offset_mm", text="")
+        row.prop(item, "edit_color", text="")
 
 
 class SEAMS_TO_FUR_PT_main(Panel):
@@ -152,6 +166,14 @@ class SEAMS_TO_FUR_PT_main(Panel):
 
     def draw(self, context):
         layout = self.layout
+        job = jobs.current()
+        if job is not None:
+            box = layout.box()
+            box.label(text=f"{job.label}...", icon="SORTTIME")
+            box.progress(text=job.text, factor=job.fraction)
+            box.operator("seams_to_fur.cancel", icon="CANCEL")
+            layout = layout.column()
+            layout.enabled = False
         # target.view_layer_active(context), not context.active_object -
         # the two differ once the active object is hidden (confirmed live:
         # showing the 3D preview hides the base mesh, and
@@ -227,9 +249,14 @@ class SEAMS_TO_FUR_PT_main(Panel):
             obj,
             "seams_to_fur_pieces",
             obj,
-            "seams_to_fur_active_piece_index",
+            "seams_to_fur_list_index",
             rows=4,
         )
+        select_row = col.row(align=True)
+        select_row.operator("seams_to_fur.select_all_pieces", text="Select All")
+        mirror = select_row.row(align=True)
+        mirror.enabled = selection.has_mirror(obj)
+        mirror.prop(obj, "seams_to_fur_mirror_selection", icon="MOD_MIRROR", toggle=True)
 
         if 0 <= obj.seams_to_fur_active_piece_index < len(obj.seams_to_fur_pieces):
             active_piece = obj.seams_to_fur_pieces[obj.seams_to_fur_active_piece_index]
@@ -238,9 +265,10 @@ class SEAMS_TO_FUR_PT_main(Panel):
                 err_box.alert = True
                 col = err_box.column(align=True)
                 col.label(text=f"'{active_piece.name}' failed to flatten:", icon="ERROR")
-                for line in active_piece.error_message.split("\n"):
-                    if line.strip():
-                        col.label(text=line.strip())
+                # Labels don't wrap by themselves; a character is about 7 px.
+                characters = int(context.region.width / (7 * context.preferences.system.ui_scale)) - 6
+                for line in textwrap.wrap(active_piece.error_message, max(20, characters)):
+                    col.label(text=line)
 
         row = layout.row(align=True)
         row.operator("seams_to_fur.flatten_piece", icon="FILE_REFRESH")
@@ -280,9 +308,17 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
 
     def draw(self, context):
         layout = self.layout
+        layout.enabled = not jobs.busy()
         obj = target.resolve_mesh_obj(context)
         if obj is None:
             return
+        shown = selection.shown_piece(context, obj)
+        if shown is not None:
+            row = layout.row(align=True)
+            row.label(text=f"Applies to: {selection.summary(context, obj)}", icon="RESTRICT_SELECT_OFF")
+            mirror = row.row()
+            mirror.enabled = selection.has_mirror(obj)
+            mirror.prop(obj, "seams_to_fur_mirror_selection", icon="MOD_MIRROR", text="", toggle=True)
 
         color_row = layout.row(align=True)
         color_row.operator("seams_to_fur.sync_piece_colors", icon="MATERIAL")
@@ -298,7 +334,7 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
         )
         if obj.seams_to_fur_show_fur_colors:
             fur_colors_box = layout.box()
-            fur_colors_box.label(text="Select piece(s) below/in viewport, then click a swatch", icon="INFO")
+            fur_colors_box.label(text="Select pieces in the list or viewport, then click a swatch", icon="INFO")
             pcoll = _get_fur_color_previews()
             grid = fur_colors_box.grid_flow(row_major=True, columns=3, even_columns=True, align=True)
             for name, color in FUR_COLOR_SWATCHES:
@@ -307,7 +343,6 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
 
         grain_row = layout.row(align=True)
         grain_row.operator("seams_to_fur.set_grain_direction", icon="EMPTY_SINGLE_ARROW")
-        grain_row.prop(obj, "seams_to_fur_grain_mirror_edit", icon="MOD_MIRROR", text="", toggle=True)
 
         arrows_visible_sub = grain_row.row(align=True)
         arrows_visible_sub.enabled = grain.grain_arrows_exist()
@@ -322,14 +357,14 @@ class SEAMS_TO_FUR_PT_appearance(Panel):
         reset_row.operator("seams_to_fur.reset_grain_direction", icon="X", text="Reset")
         reset_row.operator("seams_to_fur.reset_all_grain_directions", icon="X", text="Reset All")
 
-        if 0 <= obj.seams_to_fur_active_piece_index < len(obj.seams_to_fur_pieces):
-            active_piece = obj.seams_to_fur_pieces[obj.seams_to_fur_active_piece_index]
-            layout.prop(active_piece, "grain_direction", text="Grain Dir.")
-            layout.prop(active_piece, "fur_length", text="Fur Length")
+        if shown is not None:
+            layout.prop(shown, "edit_color")
+            layout.prop(shown, "edit_grain_direction", text="Grain Dir.")
+            layout.prop(shown, "edit_fur_length_mm")
             length_row = layout.row(align=True)
-            for label, inches in (('2"', 2.0), ('1.5"', 1.5), ('1"', 1.0), ('0.5"', 0.5), ('0.25"', 0.25)):
-                length_op = length_row.operator("seams_to_fur.set_fur_length", text=label)
-                length_op.length_m = inches * 0.0254
+            for length_mm in (50, 40, 25, 12, 6):
+                length_op = length_row.operator("seams_to_fur.set_fur_length", text=f"{length_mm}")
+                length_op.length_m = length_mm / 1000.0
 
 
 _classes = (
@@ -348,6 +383,8 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_sync_later):
+        bpy.app.timers.unregister(_sync_later)
     global _fur_color_previews
     bpy.msgbus.clear_by_owner(_msgbus_owner)
     if _subscribe_msgbus in bpy.app.handlers.load_post:

@@ -23,13 +23,22 @@ put together.
 - **Distortion-bounded flattening** via BFF, with a **distortion preview**
   (shown on the curved model itself) colored on a real physical stretch-
   percentage scale, tuned for a heavy knit fur backing.
+- **Holes** — a piece can have holes in it (an eye opening, say, or whatever
+  a closed seam loop cuts out of it). They get their own sew line, cut line
+  and notches.
+- **Failed pieces stand out** — a piece that can't be flattened is shown in
+  magenta in the 3D Preview, with its name, and the panel says why.
 - **Seam allowance** — a per-piece offset (grow/shrink) generates a
   separate cut-line boundary, live, without touching the reference
   flattened shape.
 - **Grain/fur direction** — click-drag directly on the 3D preview
-  to set a piece's fabric grain direction (with mirror-piece editing);
+  to set a piece's fabric grain direction;
   mapped onto the flattened 2D piece and into the export as a real
   double-headed grainline arrow.
+- **Several pieces at once** — tick pieces in the list (shift-click for a
+  range) or select them in the viewport, and every appearance setting and
+  seam allowance you change applies to all of them. With **Mirror Selection**
+  on, it applies to their mirror images too, grain direction mirrored.
 - **Per-piece color**, matched against a real 66-color faux-fur swatch
   catalog, with a picker panel (select piece(s) in the list or viewport,
   click a swatch) and a live particle-hair preview of length/color/grain
@@ -49,7 +58,8 @@ put together.
    surface to place a cut path (or a closed loop for a dart/patch). Or click
    **Add Empty** to build one with Blender's own Edit Mode tools.
 2. **Flatten All** to run the seam → island → BFF pipeline and produce one
-   flat pattern-piece object per island.
+   flat pattern-piece object per island. It works in the background; the
+   panel shows how far it is, and **Cancel** or Esc stops it.
 3. Dial in **Material Thickness** and each piece's seam-allowance
    **Offset** as needed.
 4. Optionally: set **Grain Direction** on the model, pick a **fabric

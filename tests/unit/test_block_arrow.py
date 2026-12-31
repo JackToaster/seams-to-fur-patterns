@@ -76,3 +76,12 @@ def test_arrow_polygon_is_a_closed_7_point_block_arrow_shape():
     # All x coordinates distinct enough to not be degenerate.
     xs = sorted(set(round(p[0], 3) for p in arrow))
     assert len(xs) >= 3
+
+
+def test_arrow_stays_out_of_holes():
+    square = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]
+    hole = [(20.0, 5.0), (80.0, 5.0), (80.0, 95.0), (20.0, 95.0)]
+    arrow = ba.fit_block_arrow(square, (0.0, -1.0), 50.0, holes=[hole])
+    assert arrow is not None
+    xs = [x for x, _y in arrow]
+    assert max(xs) <= 20.0 + 1e-6 or min(xs) >= 80.0 - 1e-6

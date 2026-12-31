@@ -82,6 +82,18 @@ def _scanline_intervals(polygon, y):
     return [(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
 
 
+def _without(intervals, gaps):
+    """intervals minus gaps, both lists of (lo, hi)."""
+    for gap_lo, gap_hi in gaps:
+        intervals = [
+            part
+            for lo, hi in intervals
+            for part in ((lo, min(hi, gap_lo)), (max(lo, gap_hi), hi))
+            if part[0] < part[1]
+        ]
+    return intervals
+
+
 def _widest_range_for_width(intervals, width):
     """Among this scanline's fill intervals, the one that can host `width`
     with the most room to spare, reduced to the (lo, hi) range a
@@ -97,7 +109,7 @@ def _widest_range_for_width(intervals, width):
     return best
 
 
-def _best_run_at_width(local_polygon, y_min, y_max, width):
+def _best_run_at_width(local_polygon, local_holes, y_min, y_max, width):
     """Sweeps N_SCANLINES scanlines top to bottom, tracking the longest
     contiguous run of rows where some single center-column stays valid
     for a width-wide arrow the whole way through. Returns
@@ -125,6 +137,8 @@ def _best_run_at_width(local_polygon, y_min, y_max, width):
     for row in range(N_SCANLINES + 1):
         y = y_min + row * step
         intervals = _scanline_intervals(local_polygon, y)
+        for hole in local_holes:
+            intervals = _without(intervals, _scanline_intervals(hole, y))
         row_range = _widest_range_for_width(intervals, width)
 
         if row_range is None:
@@ -177,6 +191,7 @@ def fit_block_arrow(
     max_length,
     ideal_width=IDEAL_WIDTH_MM,
     min_width=MIN_WIDTH_MM,
+    holes=(),
 ):
     """boundary: list of (x, y) - a simple polygon (implicitly closed).
     direction: unit (dx, dy) - the arrow points this way.
@@ -184,6 +199,7 @@ def fit_block_arrow(
     open space is available (keeps it from feeling oversized on a huge
     plain piece - the block-arrow equivalent of the old line-based
     grainline's GRAINLINE_SPAN_FRACTION).
+    holes: more such polygons, which the arrow has to stay out of.
 
     Returns a list of (x, y) points (a closed polygon, in the same space
     as `boundary`) for the fitted arrow, or None if no placement fits
@@ -196,6 +212,7 @@ def fit_block_arrow(
 
     origin = boundary[0]
     local_boundary = _to_local_frame(boundary, origin, direction)
+    local_holes = [_to_local_frame(hole, origin, direction) for hole in holes]
     ys = [p[1] for p in local_boundary]
     y_min, y_max = min(ys), max(ys)
 
@@ -209,7 +226,7 @@ def fit_block_arrow(
 
     best = None  # (length, width, center_x, center_y)
     for width in widths:
-        run = _best_run_at_width(local_boundary, y_min, y_max, width)
+        run = _best_run_at_width(local_boundary, local_holes, y_min, y_max, width)
         if run is not None:
             length, center_x, center_y = run
             best = (length, width, center_x, center_y)

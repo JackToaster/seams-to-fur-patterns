@@ -115,9 +115,10 @@ def _piece_display_name(piece):
     return piece.name[len(prefix) :] if piece.name.startswith(prefix) else piece.name
 
 
-def _fur_inches_label(piece, mm_scale):
-    inches = piece.fur_length * mm_scale / 25.4
-    return text_fit.format_inches(inches)
+def _fur_length_label(piece, mm_scale):
+    # Whole millimeters: fur isn't more exact than that, and what's labeled
+    # the same is cut from the same fabric.
+    return f"{piece.fur_length * mm_scale:.0f} mm"
 
 
 def _point_along_polyline(points, target_length):
@@ -190,7 +191,18 @@ def _closest_point_on_boundary(pt, boundary_mm):
     return best_point, best_tangent
 
 
-def _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm):
+def _hole_index(points_mm, boundary_mm, holes):
+    """Which hole a seam run goes around, or None if it's on the outline."""
+    if not holes:
+        return None
+    sample = points_mm[:: max(1, len(points_mm) // 8)]
+    loops = [boundary_mm] + [hole["boundary_mm"] for hole in holes]
+    off = [sum(polygon_offset.distance_to_edge(p, loop) for p in sample) for loop in loops]
+    nearest = off.index(min(off))
+    return nearest - 1 if nearest else None
+
+
+def _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm, holes):
     notches = []
     for partner in piece.seam_partners:
         run_points_local = [Vector(p.co) for p in partner.points]
@@ -207,22 +219,24 @@ def _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm):
         if total_length < NOTCH_MIN_RUN_LENGTH_MM:
             continue
 
+        hole = _hole_index(points_mm, boundary_mm, holes)
+        edge = boundary_mm if hole is None else holes[hole]["boundary_mm"]
         targets = [NOTCH_INSET_MM, total_length - NOTCH_INSET_MM]
         if total_length >= NOTCH_MIDPOINT_MIN_LENGTH_MM:
             targets.append(total_length / 2.0)
 
         for target in targets:
             point, _tangent = _point_along_polyline(points_mm, target)
-            point, tangent = _closest_point_on_boundary(point, boundary_mm)
+            point, tangent = _closest_point_on_boundary(point, edge)
             tlen = (tangent[0] ** 2 + tangent[1] ** 2) ** 0.5
             if tlen < 1e-9:
                 continue
             perp = (-tangent[1] / tlen, tangent[0] / tlen)
-            notches.append({"point_mm": point, "perp": perp})
+            notches.append({"point_mm": point, "perp": perp, "hole": hole})
     return notches
 
 
-def _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm):
+def _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm, holes):
     """One label per seam_partners run long enough to bother marking (same
     threshold as notches - a run too short for a notch is too short to fit
     readable text along either): a polyline inset SEAM_LABEL_INSET_MM
@@ -256,6 +270,7 @@ def _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uu
         if total_length < NOTCH_MIN_RUN_LENGTH_MM:
             continue
 
+        hole = _hole_index(points_mm, boundary_mm, holes)
         inset_points = []
         for i, (x, y) in enumerate(points_mm):
             prev_pt = points_mm[i - 1] if i > 0 else points_mm[i]
@@ -272,8 +287,13 @@ def _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uu
             # side that points toward this piece's centroid is what
             # actually guarantees "inward", not just "a" perpendicular.
             perp = (-ty / tlen, tx / tlen)
-            to_center = (cx - x, cy - y)
-            if perp[0] * to_center[0] + perp[1] * to_center[1] < 0.0:
+            # Around a hole that isn't so: there, it's the side the hole
+            # isn't on.
+            if hole is None:
+                outward = perp[0] * (cx - x) + perp[1] * (cy - y) < 0.0
+            else:
+                outward = polygon_offset.is_inside((x + perp[0], y + perp[1]), holes[hole]["boundary_mm"])
+            if outward:
                 perp = (-perp[0], -perp[1])
             inset_points.append((x + perp[0] * SEAM_LABEL_INSET_MM, y + perp[1] * SEAM_LABEL_INSET_MM))
 
@@ -366,7 +386,7 @@ def _grainline_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm):
     return ((start.x, start.y), (end.x, end.y))
 
 
-def _grainline_arrow_for_piece(boundary_mm, grainline_mm):
+def _grainline_arrow_for_piece(boundary_mm, grainline_mm, hole_loops=()):
     """A single-headed block-arrow polygon (see geometry.block_arrow) fitted
     to the largest open run of space inside the piece along the grain
     direction, capped both to the same span _grainline_for_piece's
@@ -402,14 +422,17 @@ def _grainline_arrow_for_piece(boundary_mm, grainline_mm):
         return None
     max_length = min(span, ARROW_MAX_LENGTH_MM)
 
-    try:
-        search_boundary = polygon_offset.offset_polygon(boundary_mm, -ARROW_EDGE_INSET_MM)
-    except polygon_offset.OffsetError:
-        search_boundary = boundary_mm
+    def inset(points, distance):
+        try:
+            return polygon_offset.offset_polygon(points, distance)
+        except polygon_offset.OffsetError:
+            return points
 
-    arrow = block_arrow.fit_block_arrow(search_boundary, direction, max_length)
-    if arrow is None and search_boundary is not boundary_mm:
-        arrow = block_arrow.fit_block_arrow(boundary_mm, direction, max_length)
+    search_boundary = inset(boundary_mm, -ARROW_EDGE_INSET_MM)
+    search_holes = [inset(hole, ARROW_EDGE_INSET_MM) for hole in hole_loops]
+    arrow = block_arrow.fit_block_arrow(search_boundary, direction, max_length, holes=search_holes)
+    if arrow is None:
+        arrow = block_arrow.fit_block_arrow(boundary_mm, direction, max_length, holes=hole_loops)
     return arrow
 
 
@@ -488,16 +511,15 @@ def _pack(mesh_obj, pieces, warnings):
         height_in * 25.4,
         mesh_obj.seams_to_fur_pack_spacing_mm,
         math.degrees(mesh_obj.seams_to_fur_pack_rotation),
-        slits_of=lambda p: [
-            notch_geom.notch_slit(n["point_mm"], n["perp"], p["boundary_mm"], p["cut_line_mm"]) for n in p["notches_mm"]
-        ],
+        slits_of=lambda p: [notch_geom.slit_for(p, n) for n in p["notches_mm"]],
     )
     for piece in pieces:
         # The title is always drawn level, so it has to fit the width the
         # piece ended up with, or it would run onto a close neighbor.
         xs = [x for x, _y in piece["boundary_mm"]]
+        available = min((max(xs) - min(xs)) * LABEL_WIDTH_FRACTION, piece["label_room_mm"])
         piece["label_font_size_mm"] = text_fit.fit_font_size(
-            piece["label_text"], (max(xs) - min(xs)) * LABEL_WIDTH_FRACTION, LABEL_MAX_FONT_MM, LABEL_MIN_FONT_MM
+            piece["label_text"], available, LABEL_MAX_FONT_MM, LABEL_MIN_FONT_MM
         )
     oversize = [pieces[i]["name"] for sheet in sheets if sheet["oversize"] for i in sheet["pieces"]]
     if oversize:
@@ -521,16 +543,20 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
     zero-offset flattened boundary, simplified - see geometry.simplify -
     to drop mesh-topology zigzag noise before it's used for anything
     else), cut_line_mm (the offset boundary, or None if offset_mm == 0),
-    label_pos_mm (the piece's own centroid - always centered), label_text
+    holes_mm (one dict per hole in the piece, with its own boundary_mm and
+    cut_line_mm - a seam allowance makes that one smaller; None as well if
+    the hole is too small for the allowance),
+    label_pos_mm (the piece's own centroid, unless a hole is in the way
+    there), label_room_mm (the width a hole leaves for the title), label_text
     (the piece *number* + fur length + swatch name, e.g. '12 (1/4"
     Saffron)' - see _piece_display_name for why "Piece " is dropped),
     label_number/label_suffix (label_text split into the bare number and
-    everything after it, e.g. "12" / ' (1/4" Saffron)' - so a renderer can
+    everything after it, e.g. "12" / ' (6 mm Saffron)' - so a renderer can
     bold just the number), label_font_size_mm (shrunk to fit the piece's
     own width - see text_fit.fit_font_size - rather than a fixed size that
     can overflow a small piece), offset_mm, swatch_name (nearest
     fur_colors.py match), fur_type (swatch_name + fur length together,
-    e.g. '1/4" Saffron' - the same text as label_suffix, minus the
+    e.g. '6 mm Saffron' - the same text as label_suffix, minus the
     parens - what actually distinguishes one "type of fabric to cut from"
     from another; two pieces sharing a swatch_name but a different fur
     length are still a different fur_type. Used to group pieces into
@@ -552,7 +578,8 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
     - see geometry.block_arrow - or None if nothing large enough fits
     anywhere at all), notches_mm (list of {"point_mm", "perp"} dicts, perp
     a unit 2D tangent-perpendicular direction for drawing a short tick
-    mark there), seam_labels (list of {"text", "mode", ...} dicts - one
+    mark there, plus hole: the index into holes_mm it's on, or None for the
+    outline), seam_labels (list of {"text", "mode", ...} dicts - one
     per seam_partners run long enough to bother marking, "text" the
     *other* piece's display number - "this edge sews to that piece" -
     "mode" either "curved" (path_mm: an inset polyline just inside that
@@ -594,7 +621,7 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
     """
     if warnings is None:
         warnings = []
-    no_cut_line, bad_outline, too_small = [], [], []
+    no_cut_line, no_hole, bad_outline, too_small = [], [], [], []
     piece_by_uuid = {p.uuid: p for p in mesh_obj.seams_to_fur_pieces}
 
     pieces = []
@@ -605,13 +632,13 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
 
         faces = [list(poly.vertices) for poly in flat_obj.data.polygons]
         try:
-            loop_indices = boundary.ordered_boundary_loop(faces)
+            outline, hole_loops = boundary.outline_and_holes(faces, [v.co for v in flat_obj.data.vertices])
         except boundary.BoundaryError:
             bad_outline.append(piece.name)
             continue
 
         mat = flat_obj.matrix_world
-        boundary_mm = [_local_to_mm(mat, mm_scale, flat_obj.data.vertices[i].co) for i in loop_indices]
+        boundary_mm = [_local_to_mm(mat, mm_scale, flat_obj.data.vertices[i].co) for i in outline]
         # Dropping near-collinear mesh-topology noise before it's used for
         # anything else (the sew line itself, offsetting, arrow search) -
         # see geometry.simplify's own docstring for why this specifically
@@ -632,6 +659,21 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
             except polygon_offset.OffsetError:
                 no_cut_line.append(piece.name)
 
+        holes = []
+        for loop in hole_loops:
+            points = [_local_to_mm(mat, mm_scale, flat_obj.data.vertices[i].co) for i in loop]
+            # A small hole keeps more detail, or it would lose its shape.
+            size = max(math.dist(points[0], p) for p in points)
+            points = simplify.simplify_polygon(points, min(simplify.DEFAULT_EPSILON_MM, size * 0.02))
+            hole = {"boundary_mm": points, "cut_line_mm": None}
+            if cut_line_mm is not None:
+                try:
+                    hole["cut_line_mm"] = polygon_offset.offset_hole(points, offset_mm)
+                except polygon_offset.OffsetError:
+                    if piece.name not in no_hole:
+                        no_hole.append(piece.name)
+            holes.append(hole)
+
         xs = [p[0] for p in boundary_mm]
         ys = [p[1] for p in boundary_mm]
         label_pos_mm = (sum(xs) / len(xs), sum(ys) / len(ys))
@@ -648,14 +690,22 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
 
         swatch_name = nearest_swatch_name(piece.color)
         display_name = _piece_display_name(piece)
-        fur_inches = _fur_inches_label(piece, mm_scale)
-        fur_type = f"{fur_inches} {swatch_name}" if swatch_name else fur_inches
+        fur_length = _fur_length_label(piece, mm_scale)
+        fur_type = f"{fur_length} {swatch_name}" if swatch_name else fur_length
         label_suffix = f" ({fur_type})"
         label_text = f"{display_name}{label_suffix}"
+        label_room_mm = math.inf
+        if holes:
+            half_width = len(label_text) * LABEL_MAX_FONT_MM * text_fit.CHAR_WIDTH_FACTOR / 2.0
+            label_pos_mm, room = text_fit.clear_spot(
+                boundary_mm, [h["boundary_mm"] for h in holes], label_pos_mm, half_width
+            )
+            label_room_mm = 2.0 * room
+            available_width_mm = min(available_width_mm, label_room_mm)
         label_font_size_mm = text_fit.fit_font_size(label_text, available_width_mm, LABEL_MAX_FONT_MM, LABEL_MIN_FONT_MM)
 
         seam_labels = (
-            _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm)
+            _seam_labels_for_piece(piece, flat_obj, flat_map, mat, mm_scale, piece_by_uuid, boundary_mm, holes)
             if flat_map is not None
             else []
         )
@@ -664,7 +714,9 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
             "name": piece.name,
             "boundary_mm": boundary_mm,
             "cut_line_mm": cut_line_mm,
+            "holes_mm": holes,
             "label_pos_mm": label_pos_mm,
+            "label_room_mm": label_room_mm,
             "label_text": label_text,
             "label_number": display_name,
             "label_suffix": label_suffix,
@@ -673,9 +725,13 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
             "swatch_name": swatch_name,
             "fur_type": fur_type,
             "grainline_mm": grainline_mm,
-            "grainline_arrow_mm": _grainline_arrow_for_piece(boundary_mm, grainline_mm),
+            "grainline_arrow_mm": _grainline_arrow_for_piece(
+                boundary_mm, grainline_mm, [h["boundary_mm"] for h in holes]
+            ),
             "notches_mm": (
-                _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm) if flat_map is not None else []
+                _notches_for_piece(piece, flat_obj, flat_map, mat, mm_scale, boundary_mm, holes)
+                if flat_map is not None
+                else []
             ),
             "seam_labels": seam_labels,
         }
@@ -699,6 +755,11 @@ def gather_piece_export_data(context, mesh_obj, mm_scale, seam_allowance_overrid
         warnings.append(
             f"No cut line for {_quoted(no_cut_line)}: the seam allowance doesn't fit the outline. "
             f"These would be cut on the sew line - try a smaller allowance"
+        )
+    if no_hole:
+        warnings.append(
+            f"{_quoted(no_hole)} has a hole too small for its seam allowance: only its sew line is "
+            f"marked, and it won't be cut out"
         )
     if bad_outline:
         warnings.append(f"Left out {_quoted(bad_outline)}: no usable outline")

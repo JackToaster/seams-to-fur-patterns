@@ -246,3 +246,42 @@ def offset_polygon(points, distance):
         )
 
     return new_points
+
+
+def is_inside(point, polygon):
+    x, y = point
+    inside = False
+    for i, (x2, y2) in enumerate(polygon):
+        x1, y1 = polygon[i - 1]
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def distance_to_edge(point, polygon):
+    """Distance from point to the nearest edge of a closed polygon."""
+    x, y = point
+    nearest = math.inf
+    for i, (x2, y2) in enumerate(polygon):
+        x1, y1 = polygon[i - 1]
+        dx, dy = x2 - x1, y2 - y1
+        length2 = dx * dx + dy * dy
+        t = 0.0 if length2 == 0.0 else max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / length2))
+        nearest = min(nearest, math.hypot(x - x1 - t * dx, y - y1 - t * dy))
+    return nearest
+
+
+def offset_hole(points, distance):
+    """The cut line of a hole in a piece. A seam allowance (positive distance)
+    adds fabric, so the hole that gets cut is *smaller* than the sewn one.
+
+    Raises OffsetError if the hole is too small for that. offset_polygon can't
+    be relied on to notice: a hole shrunk past nothing comes out the other
+    side as a plausible shape again."""
+    result = offset_polygon(points, -distance)
+    if distance > 0.0 and (
+        polygon_area(result) < 0.01 * polygon_area(points)
+        or any(not is_inside(p, points) or distance_to_edge(p, points) < 0.95 * distance for p in result)
+    ):
+        raise OffsetError(f"The hole is too small for an allowance of {distance}")
+    return result

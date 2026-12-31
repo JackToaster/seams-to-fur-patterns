@@ -47,6 +47,8 @@ _RETIRED_COLLECTION_PREFIXES = ("STF Cut — ", "STF Distortion — ")
 PREVIEW_SIGNATURE_PROP = "seams_to_fur_preview_signature"
 # On a 3D piece object: the hash of the island it shows.
 ISLAND_HASH_PROP = "seams_to_fur_island_hash"
+# On a 3D piece object: why that island can't be flattened, or empty.
+PROBLEM_PROP = "seams_to_fur_problem"
 
 ARROW_CURVED = "GRAIN_ARROW"
 ARROW_FLAT = "FLAT_GRAIN_ARROW"
@@ -54,6 +56,11 @@ ARROW_FLAT = "FLAT_GRAIN_ARROW"
 
 def in_scene(obj):
     return obj is not None and any(scene.objects.get(obj.name) == obj for scene in bpy.data.scenes)
+
+
+def object_by_uid(session_uid):
+    """An object again after an undo, which replaces all of them."""
+    return next((obj for obj in bpy.data.objects if obj.session_uid == session_uid), None)
 
 
 def _linked(owner, prop):
@@ -160,6 +167,14 @@ def preview_objects(mesh_obj):
 def preview_object(mesh_obj, piece):
     """piece's 3D object, if the preview has been built."""
     return next((obj for obj in preview_objects(mesh_obj) if obj.get(PIECE_UUID_PROP) == piece.uuid), None)
+
+
+def preview_labels(mesh_obj):
+    """The markers that name the pieces that can't be flattened."""
+    coll = get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
+    if coll is None:
+        return []
+    return [obj for obj in coll.objects if obj.type == "EMPTY" and _linked(obj, SOURCE_PROP) == mesh_obj]
 
 
 def remove_preview(mesh_obj):
@@ -301,6 +316,12 @@ def migrate():
     for obj in objects:
         if not obj.is_editable:
             continue
+        if SEAM_CURVE_PROP in obj and not obj.hide_select:  # a tube
+            for scene in bpy.data.scenes:
+                for view_layer in scene.view_layers:
+                    if obj.name in view_layer.objects:
+                        obj.select_set(False, view_layer=view_layer)
+            obj.hide_select = True
         for prop in (SEAM_SOURCE_PROP, SOURCE_PROP):
             name = obj.get(prop)
             # A name that matches nothing stays, so the object still reads

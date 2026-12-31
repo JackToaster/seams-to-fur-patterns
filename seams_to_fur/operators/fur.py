@@ -8,6 +8,7 @@ modifier, and no UV layers of their own to disturb.
 """
 
 import math
+import time
 
 import bpy
 from bpy.props import FloatProperty
@@ -15,7 +16,7 @@ from bpy.types import Operator
 from mathutils import Vector
 
 from ..geometry.flat_map import FlatMap
-from . import links, target
+from . import jobs, links, selection, target
 
 FUR_MODIFIER_NAME = "STF Fur Preview"
 FUR_MATERIAL_NAME = "STF Fur"
@@ -444,14 +445,29 @@ def refresh_piece_fur_full(context, mesh_obj, piece):
     _sync_fur_particle_system(context, mesh_obj, piece_obj, piece, density=existing_count, face_fraction=1.0)
 
 
-def apply(context, mesh_obj, density):
-    """Adds fur to every 3D piece object, or updates what's there. density is
-    the number of hairs over the whole mesh."""
-    piece_objs = [(piece, links.preview_object(mesh_obj, piece)) for piece in mesh_obj.seams_to_fur_pieces]
-    piece_objs = [(piece, obj) for piece, obj in piece_objs if obj is not None]
-    total_faces = sum(len(obj.data.polygons) for _piece, obj in piece_objs) or 1
-    for piece, obj in piece_objs:
-        _sync_fur_particle_system(context, mesh_obj, obj, piece, density, len(obj.data.polygons) / total_faces)
+def update_steps(context, mesh_obj, piece_uuids, density, background):
+    """Generator for operators.jobs that adds fur to the 3D objects of these
+    pieces, or updates what's there. density is the number of hairs over the
+    whole mesh, or None to keep each piece's and only add fur to none. With
+    background it yields often enough to keep Blender responsive."""
+    mesh_uid = mesh_obj.session_uid
+    total_faces = sum(len(obj.data.polygons) for obj in links.preview_objects(mesh_obj)) or 1
+    started = time.monotonic()
+    for number, piece_uuid in enumerate(piece_uuids):
+        if background and time.monotonic() - started > 0.1:
+            yield number / len(piece_uuids), jobs.UPDATING_PREVIEW
+            started = time.monotonic()
+            mesh_obj = links.object_by_uid(mesh_uid)  # there may have been an undo
+            if mesh_obj is None:
+                return
+        piece = next((p for p in mesh_obj.seams_to_fur_pieces if p.uuid == piece_uuid), None)
+        obj = links.preview_object(mesh_obj, piece) if piece is not None else None
+        if obj is None:
+            continue
+        if density is None:
+            refresh_piece_fur_full(context, mesh_obj, piece)
+        else:
+            _sync_fur_particle_system(context, mesh_obj, obj, piece, density, len(obj.data.polygons) / total_faces)
 
 
 def set_visible(mesh_obj, visible):
@@ -463,7 +479,7 @@ def set_visible(mesh_obj, visible):
 
 class SEAMS_TO_FUR_OT_set_fur_length(Operator):
     """Quick-set the selected piece(s)' fur length to a preset value - same
-    selection semantics as seams_to_fur.apply_swatch_color (see target.selected_pieces):
+    selection semantics as seams_to_fur.apply_swatch_color (see operators.selection):
     pieces selected in the viewport, or the active piece from the list if
     none are."""
 
@@ -476,11 +492,11 @@ class SEAMS_TO_FUR_OT_set_fur_length(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        pieces = target.selected_pieces(context, mesh_obj)
+        pieces = selection.targets(context, mesh_obj)
         if not pieces:
             self.report(
                 {"ERROR"},

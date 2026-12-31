@@ -60,7 +60,7 @@ class _Path:
         return result
 
 
-def cut_seams(bm, skeletons, segment_length, mirror=None):
+def cut_seams(bm, skeletons, segment_length, mirror=None, progress=lambda fraction: None):
     """Cuts every skeleton - a (vertices, edges) pair - into bm, marking the
     cut in mesh_cut.SEAM_LAYER. mirror is the (point, normal, merge
     distance) of the mesh's Mirror modifier plane, if it has one."""
@@ -76,11 +76,16 @@ def cut_seams(bm, skeletons, segment_length, mirror=None):
     # One vertex cache for the whole network, so every path through a shared
     # point uses the same vertex.
     vertex_cache = {}
-    for path in paths:
+    for number, path in enumerate(paths):
+        progress(number / len(paths))
         path.points[0] = node_position[path.nodes[0]]
         path.points[-1] = node_position[path.nodes[1]]
         for points in path.pieces():
             mesh_cut.cut_path_into_mesh(bm, points, vertex_cache=vertex_cache)
+    # Splitting a single face leaves the new elements without an index.
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
 
 
 def _project(skeletons, bvh, segment_length, mirror):

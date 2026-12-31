@@ -13,21 +13,24 @@ position are left out, so moving an object doesn't change its pattern.
 """
 
 import hashlib
+import pickle
+import subprocess
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
-import bmesh
 import bpy
 import numpy as np
 from bpy.app.handlers import persistent
 from mathutils import Matrix, Vector
 
-from ..geometry import curve_display, islands, mesh_cut, seam_network
+from ..geometry import curve_display, cut_job
 from ..geometry.islands import TopologyError
 from . import links
 
 # Part of the signature. Increase it when the same input starts giving a
 # different cut, so patterns from before are recognized as outdated.
-CUT_VERSION = 2
+CUT_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,8 @@ class Island:
     faces: list  # wound so that normals point outward
     centroid: tuple  # local space
     hash: str
+    problem: str  # why it can't be flattened, or empty
+    area: float
 
 
 @dataclass(frozen=True)
@@ -168,14 +173,92 @@ def signature_for_drawing(context, mesh_obj):
 
 
 def get_cut(context, mesh_obj):
-    """The mesh's current cut. Raises TopologyError if it can't be cut."""
+    """The mesh's current cut, made right now if need be, which can take many
+    seconds. Raises TopologyError if it can't be cut."""
+    cut, signature = _cached(context, mesh_obj)
+    if cut is None:
+        job = _job_for(context, mesh_obj)
+        cut = _store(mesh_obj, signature, job, cut_job.run(job))
+    return cut
+
+
+def cut_steps(context, mesh_obj, background):
+    """A generator for operators.jobs, after which get_cut has nothing left to
+    do. With background, another process does the cutting. Raises
+    TopologyError like get_cut does."""
+    mesh_uid = mesh_obj.session_uid
+    for _attempt in range(3):
+        cut, signature = _cached(context, mesh_obj)
+        if cut is not None:
+            return
+        job = _job_for(context, mesh_obj)
+        if not background:
+            _store(mesh_obj, signature, job, cut_job.run(job))
+            return
+        result = yield from _run_elsewhere(job)
+        # Anything may have happened meanwhile, even undo, which replaces
+        # every object.
+        mesh_obj = links.object_by_uid(mesh_uid)
+        if mesh_obj is None:
+            raise TopologyError("The source mesh was removed while it was being cut")
+        _store(mesh_obj, signature, job, result)
+        # Usually returns the next time around: that was the current mesh.
+    raise TopologyError("The mesh or its seams kept changing while they were being cut - try again")
+
+
+def _cached(context, mesh_obj):
+    """(cut, signature), cut being None if it has to be made."""
     links.migrate()
     _check_modifiers_evaluated(context, mesh_obj)
     signature = current_signature(context, mesh_obj)
     cut = _cuts.get(mesh_obj.session_uid)
-    if cut is None or cut.signature != signature:
-        cut = _cuts[mesh_obj.session_uid] = _make_cut(context, mesh_obj, signature)
+    return (cut if cut is not None and cut.signature == signature else None), signature
+
+
+def _store(mesh_obj, signature, job, result):
+    scale = Matrix(job["scale"])
+    cut = _cuts[mesh_obj.session_uid] = Cut(
+        signature,
+        [Island(*island) for island in result["islands"]],
+        result["seam_runs"],
+        scale.inverted(),
+        scale.determinant() < 0.0,
+    )
     return cut
+
+
+def _run_elsewhere(job):
+    """Generator that has cut_worker.py do the job. Closing it stops that."""
+    process = None
+    with tempfile.TemporaryDirectory(prefix="seams_to_fur_cut_", ignore_cleanup_errors=True) as folder:
+        folder = Path(folder)
+        (folder / "job.pickle").write_bytes(pickle.dumps(job))
+        worker = Path(__file__).resolve().parents[1] / "cut_worker.py"
+        try:
+            with open(folder / "log.txt", "wb") as log:
+                process = subprocess.Popen(
+                    [bpy.app.binary_path, "--background", "--factory-startup", "--python-exit-code", "1",
+                     "--python", str(worker), "--", str(folder)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            while process.poll() is None:
+                try:
+                    fraction = float((folder / "progress.txt").read_text())
+                except (OSError, ValueError):
+                    fraction = 0.0
+                yield fraction, "Cutting the mesh"
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+        result = folder / "result.pickle"
+        if not result.exists():
+            print((folder / "log.txt").read_text(errors="replace"))
+            raise TopologyError("Cutting the mesh failed unexpectedly - see the system console for details")
+        return pickle.loads(result.read_bytes())
 
 
 def _check_modifiers_evaluated(context, mesh_obj):
@@ -198,50 +281,12 @@ def _check_modifiers_evaluated(context, mesh_obj):
             )
 
 
-def _sized_bmesh(context, mesh_obj, scale):
-    """mesh_obj with its modifiers applied, triangulated, in sized space and
-    shelled outward by the material thickness."""
-    evaluated = mesh_obj.evaluated_get(context.evaluated_depsgraph_get())
-    bm = bmesh.new()
-    bm.from_mesh(evaluated.to_mesh())
-    evaluated.to_mesh_clear()
-
-    # Triangulate up front: geometry.mesh_cut's face-walking cut assumes
-    # each face is planar (it projects points into a 2D basis derived from
-    # the face's own normal+one vertex) to test path/edge crossings - a
-    # generative modifier stack (Subdivision Surface, geometry nodes) can
-    # leave genuinely non-planar n-gons, where that 2D projection doesn't
-    # faithfully represent the face's real shape and can miss a crossing
-    # that's geometrically really there (confirmed on a real mesh: several
-    # percent of seam segments silently failed to find any exit on such
-    # faces). Triangles are always exactly planar, removing the ambiguity
-    # at the source rather than working around it in the cutter.
-    bmesh.ops.triangulate(bm, faces=bm.faces[:])
-
-    for v in bm.verts:
-        v.co = scale @ v.co
-    if scale.determinant() < 0.0:
-        # Mirrors the shape without reversing its faces, which would leave
-        # the pattern seen from the inside.
-        bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
-    bm.normal_update()
-
-    thickness = mesh_obj.seams_to_fur_thickness_mm / 1000.0 / unit_scale(context)
-    if thickness:
-        offsets = [v.normal * thickness for v in bm.verts]
-        for v, offset in zip(bm.verts, offsets):
-            v.co += offset
-        bm.normal_update()
-    bm.verts.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-    return bm
-
-
-def _make_cut(context, mesh_obj, signature):
+def _job_for(context, mesh_obj):
+    """Everything geometry.cut_job needs to know, in a form that can be sent
+    to another process."""
     scale = scale_matrix(mesh_obj)
     if abs(scale.determinant()) < 1e-12:
         raise TopologyError(f"'{mesh_obj.name}' has a scale of zero on some axis")
-    to_local = scale.inverted()
     sized_from_world = scale.to_4x4() @ mesh_obj.matrix_world.inverted()
 
     depsgraph = context.evaluated_depsgraph_get()
@@ -250,48 +295,31 @@ def _make_cut(context, mesh_obj, signature):
         verts, edges = curve_display.evaluated_skeleton_geometry(curve_obj, depsgraph)
         if not edges:
             raise TopologyError(f"Seam curve '{curve_obj.name}' needs at least one edge")
-        skeletons.append(([sized_from_world @ v for v in verts], edges))
+        skeletons.append(([tuple(sized_from_world @ v) for v in verts], edges))
 
-    segment_length = curve_display.segment_length_for(mesh_obj)
-    bm = _sized_bmesh(context, mesh_obj, scale)
-    try:
-        if skeletons:
-            oversized = mesh_cut.check_oversized_faces(bm, segment_length)
-            if oversized:
-                print(
-                    f"Seams to Fur Patterns: '{mesh_obj.name}' has {oversized} face(s) much larger than its "
-                    f"seams' resample spacing ({segment_length:.4g}) - the cut may follow the seams' "
-                    f"curvature less precisely than the preview suggests there. Consider subdividing the mesh more."
-                )
-            point, normal, has_mirror, merge_distance = curve_display.mirror_plane_for(mesh_obj)
-            mirror = None
-            if has_mirror:
-                mirror = (sized_from_world @ point, sized_from_world.to_3x3() @ normal, merge_distance)
-            seam_network.cut_seams(bm, skeletons, segment_length, mirror)
+    mirror = None
+    if skeletons:
+        point, normal, has_mirror, merge_distance = curve_display.mirror_plane_for(mesh_obj)
+        if has_mirror:
+            mirror = (tuple(sized_from_world @ point), tuple(sized_from_world.to_3x3() @ normal), merge_distance)
 
-        seam_edges = mesh_cut.seam_edge_indices(bm)
-        face_island, count = islands.isolate_islands(bm, seam_edges)
-        if skeletons:
-            # A cut can leave slivers on strongly curved surfaces. Fold
-            # anything implausibly small back into its real neighbor.
-            seam_edges = islands.merge_small_islands(bm, face_island, seam_edges, (segment_length * 0.25) ** 2)
-            count = len(set(face_island.values()))
-
-        faces_of = [[] for _ in range(count)]
-        for face_index, island_id in face_island.items():
-            faces_of[island_id].append(face_index)
-        made = []
-        for face_indices in faces_of:
-            verts, faces = islands.split_island_for_flatten(bm, face_indices, seam_edges)
-            centroid = to_local @ islands.island_centroid(bm, face_indices)
-            made.append(Island(verts, faces, tuple(centroid), islands.island_hash(verts, faces)))
-        runs = {
-            pair: [[to_local @ co for co in run] for run in pair_runs]
-            for pair, pair_runs in islands.find_seam_partners(bm, face_island, seam_edges).items()
-        }
-    finally:
-        bm.free()
-    return Cut(signature, made, runs, to_local, scale.determinant() < 0.0)
+    evaluated = mesh_obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    corners = _array(mesh.loops, "vertex_index", 1, np.int32).tolist()
+    starts = _array(mesh.polygons, "loop_start", 1, np.int32).tolist()
+    job = {
+        "name": mesh_obj.name,
+        "verts": _array(mesh.vertices, "co", 3, np.float32).reshape(-1, 3).tolist(),
+        "edges": _array(mesh.edges, "vertices", 2, np.int32).reshape(-1, 2).tolist(),
+        "faces": [corners[a:b] for a, b in zip(starts, starts[1:] + [len(corners)])],
+        "scale": [tuple(row) for row in scale],
+        "thickness": mesh_obj.seams_to_fur_thickness_mm / 1000.0 / unit_scale(context),
+        "skeletons": skeletons,
+        "segment_length": curve_display.segment_length_for(mesh_obj),
+        "mirror": mirror,
+    }
+    evaluated.to_mesh_clear()
+    return job
 
 
 # --- Registration ------------------------------------------------------------

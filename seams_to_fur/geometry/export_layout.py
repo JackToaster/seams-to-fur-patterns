@@ -63,6 +63,10 @@ def _translate_piece_geometry(piece, dx, dy):
     if piece.get("cut_line_mm"):
         piece["cut_line_mm"] = [(x + dx, y + dy) for x, y in piece["cut_line_mm"]]
 
+    for hole in piece.get("holes_mm", []):
+        for line in ("boundary_mm", "cut_line_mm"):
+            hole[line] = hole[line] and [(x + dx, y + dy) for x, y in hole[line]]
+
     if piece.get("grainline_mm"):
         (sx, sy), (ex, ey) = piece["grainline_mm"]
         piece["grainline_mm"] = ((sx + dx, sy + dy), (ex + dx, ey + dy))
@@ -115,6 +119,10 @@ def rotate_piece_geometry(piece, angle_rad, pivot):
 
     if piece.get("cut_line_mm"):
         piece["cut_line_mm"] = [rot_point(p) for p in piece["cut_line_mm"]]
+
+    for hole in piece.get("holes_mm", []):
+        for line in ("boundary_mm", "cut_line_mm"):
+            hole[line] = hole[line] and [rot_point(p) for p in hole[line]]
 
     if piece.get("grainline_mm"):
         s, e = piece["grainline_mm"]
@@ -214,6 +222,7 @@ def _turn_angles(piece, max_rotation_deg):
 
 
 def _shape(piece, max_rotation_deg, slits):
+    # Holes don't count: nothing gets packed inside another piece.
     polygons = [piece["boundary_mm"]]
     if piece.get("cut_line_mm"):
         polygons.append(piece["cut_line_mm"])

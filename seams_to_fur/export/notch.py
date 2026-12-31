@@ -61,7 +61,7 @@ def _ray_polygon_hit(origin, direction, points):
     return best
 
 
-def notch_slit(point, perp, boundary, cut_line=None, fallback_length=NOTCH_FALLBACK_LENGTH_MM):
+def notch_slit(point, perp, boundary, cut_line=None, fallback_length=NOTCH_FALLBACK_LENGTH_MM, hole=False):
     """(start, end) of a notch slit: start is `point` on the sew line
     (boundary), end is where a ray from it - along whichever of +/-perp
     points *out* of the piece - meets cut_line (the seam-allowance line).
@@ -70,13 +70,16 @@ def notch_slit(point, perp, boundary, cut_line=None, fallback_length=NOTCH_FALLB
 
     With no cut_line (no seam allowance), or if the ray somehow misses it,
     the slit just runs fallback_length outward from the boundary instead.
+
+    hole: boundary and cut_line are those of a hole in the piece, so "out of
+    the piece" is into the hole.
     """
     px, py = point
     plen = math.hypot(*perp)
     if plen < 1e-12:
         return point, point
     ux, uy = perp[0] / plen, perp[1] / plen
-    if point_in_polygon((px + ux * _SIDE_PROBE_MM, py + uy * _SIDE_PROBE_MM), boundary):
+    if point_in_polygon((px + ux * _SIDE_PROBE_MM, py + uy * _SIDE_PROBE_MM), boundary) != hole:
         ux, uy = -ux, -uy
 
     length = None
@@ -84,4 +87,15 @@ def notch_slit(point, perp, boundary, cut_line=None, fallback_length=NOTCH_FALLB
         length = _ray_polygon_hit((px, py), (ux, uy), cut_line)
     if length is None:
         length = fallback_length
+        if hole:  # don't cut into the piece on the far side of a small one
+            length = min(length, (_ray_polygon_hit((px, py), (ux, uy), boundary) or 0.0) / 2.0)
     return (px, py), (px + ux * length, py + uy * length)
+
+
+def slit_for(piece, notch):
+    """notch_slit for one of the notches_mm of a gathered piece dict (see
+    operators/export_common.py): on its outline, or on the edge of a hole."""
+    if notch.get("hole") is None:
+        return notch_slit(notch["point_mm"], notch["perp"], piece["boundary_mm"], piece.get("cut_line_mm"))
+    hole = piece["holes_mm"][notch["hole"]]
+    return notch_slit(notch["point_mm"], notch["perp"], hole["boundary_mm"], hole["cut_line_mm"], hole=True)

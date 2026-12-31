@@ -197,3 +197,18 @@ def test_shelf_wraps_to_a_new_row_when_it_would_exceed_shelf_width():
     # third doesn't (610+10+300=920>700) and must wrap to a new row.
     assert ys[0] == ys[1], "first two pieces should share a row"
     assert ys[2] > ys[1], "third piece should have wrapped to a new row"
+
+
+def test_holes_move_and_turn_with_their_piece():
+    piece = {
+        "name": "P",
+        "boundary_mm": [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+        "holes_mm": [{"boundary_mm": [(1.0, 0.0), (2.0, 0.0), (2.0, 1.0)], "cut_line_mm": None}],
+        "label_pos_mm": (5.0, 5.0),
+    }
+    export_layout.rotate_piece_geometry(piece, math.pi / 2.0, (0.0, 0.0))
+    export_layout._translate_piece_geometry(piece, 5.0, 0.0)
+    hole = piece["holes_mm"][0]
+    assert hole["cut_line_mm"] is None
+    for got, expected in zip(hole["boundary_mm"], [(5.0, 1.0), (5.0, 2.0), (4.0, 2.0)]):
+        assert math.dist(got, expected) < 1e-9

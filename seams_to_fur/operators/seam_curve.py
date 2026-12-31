@@ -160,6 +160,7 @@ def refresh_display(context, curve_obj, force=False):
         _get_or_create_collection(context, TUBE_COLLECTION).objects.link(tube_obj)
 
     tube_obj[links.SEAM_CURVE_PROP] = curve_obj
+    tube_obj.hide_select = True  # only there to look at
     curve_display.rebuild_display(tube_obj.data, verts, edges, mesh_obj, bvh, bias_world=bias)
     _last_skeleton_signature[curve_obj.name] = signature
     return tube_obj
@@ -418,6 +419,7 @@ class SEAMS_TO_FUR_OT_draw_seam_curve(Operator):
         self.tube_obj = bpy.data.objects.new(self.curve_obj.name + TUBE_SUFFIX, tube_data)
         self.tube_obj[links.SEAM_CURVE_PROP] = self.curve_obj
         self.tube_obj.show_in_front = True
+        self.tube_obj.hide_select = True
         self.tube_obj.color = SEAM_CURVE_COLOR
         tube_data.materials.append(_get_or_create_seam_curve_material())
         _get_or_create_collection(context, TUBE_COLLECTION).objects.link(self.tube_obj)

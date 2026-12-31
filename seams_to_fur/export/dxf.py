@@ -123,12 +123,17 @@ def build_dxf(pieces, sheets=None):
         if cut_line_mm:
             entities.append(_polyline_entity("CUTLINE", cut_line_mm, closed=True))
 
+        for hole in p.get("holes_mm", []):
+            entities.append(_polyline_entity("SEWLINE", hole["boundary_mm"], closed=True))
+            if hole["cut_line_mm"]:
+                entities.append(_polyline_entity("CUTLINE", hole["cut_line_mm"], closed=True))
+
         grainline_arrow_mm = p.get("grainline_arrow_mm")
         if grainline_arrow_mm:
             entities.append(_polyline_entity("GRAINLINE", grainline_arrow_mm, closed=True))
 
         for notch in p.get("notches_mm", []):
-            (x1, y1), (x2, y2) = notch_geom.notch_slit(notch["point_mm"], notch["perp"], p["boundary_mm"], cut_line_mm)
+            (x1, y1), (x2, y2) = notch_geom.slit_for(p, notch)
             entities.append(_line_entity("NOTCHES", x1, y1, x2, y2))
 
         lx, ly = p["label_pos_mm"]

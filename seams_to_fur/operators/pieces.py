@@ -33,6 +33,7 @@ _KEPT = (
     "cut_line",
     "error_message",
     "baked_island_hash",
+    "selected_in_list",
 )
 
 
@@ -43,6 +44,12 @@ def is_outdated(mesh_obj, piece):
         or piece.baked_island_hash != piece.island_hash
         or links.flat_object(mesh_obj, piece) is None
     )
+
+
+def has_failed(mesh_obj, piece):
+    """True if the last attempt to flatten piece didn't work. An allowance
+    that doesn't fit is an error too, but leaves a usable pattern."""
+    return bool(piece.error_message) and is_outdated(mesh_obj, piece)
 
 
 def outdated(context, mesh_obj):
@@ -121,6 +128,7 @@ def sync(mesh_obj, cut):
             piece.uuid = piece_uuid or str(uuid_mod.uuid4())
             piece.sample_point = island.centroid
             piece.island_hash = island.hash
+            piece.area = island.area
             if piece_uuid:
                 for name, value in kept[piece_uuid].items():
                     setattr(piece, name, value)

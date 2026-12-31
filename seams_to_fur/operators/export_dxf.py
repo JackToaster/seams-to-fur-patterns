@@ -4,7 +4,7 @@ from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper
 
 from ..export import dxf as dxf_export
-from . import export_common, target
+from . import export_common, jobs, target
 
 
 class SEAMS_TO_FUR_OT_export_dxf(Operator, ExportHelper):
@@ -35,7 +35,7 @@ class SEAMS_TO_FUR_OT_export_dxf(Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
         gathered = export_common.pieces_for_export(self, context)

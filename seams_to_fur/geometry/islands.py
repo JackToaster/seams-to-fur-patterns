@@ -6,15 +6,14 @@ sees is operators.pieces' job.
 """
 
 import hashlib
-from collections import Counter
 
 import numpy as np
 from mathutils import Vector
 
 
 class TopologyError(Exception):
-    """Raised when a mesh can't be cut, or an island isn't valid disk
-    topology for flattening."""
+    """Raised when a mesh can't be cut, or an island can't be
+    flattened."""
 
 
 def isolate_islands(bm, seam_edge_indices):
@@ -178,45 +177,6 @@ def split_island_for_flatten(bm, island_face_indices, seam_edge_indices):
         faces_local.append(local_face)
 
     return verts_list, faces_local
-
-
-def validate_disk_topology(faces):
-    """Check that faces (lists of vertex indices, as returned by
-    split_island_for_flatten) form a single disk: manifold, one boundary
-    loop, no holes. Raises TopologyError with a human-readable reason if
-    not, rather than letting bad topology reach the flattening backend.
-
-    Works on the split island, not the raw one, because a cut inside an
-    island changes its topology: a tube with one lengthwise seam is a ring
-    until the seam's vertices are duplicated, and a disk after.
-    """
-    verts = set()
-    edges = Counter()
-    for face in faces:
-        verts.update(face)
-        edges.update(frozenset((face[i], face[(i + 1) % len(face)])) for i in range(len(face)))
-
-    worst = max(edges.values(), default=0)
-    if worst > 2:
-        raise TopologyError(
-            f"Island has a non-manifold edge (shared by {worst} faces); "
-            f"clean up the mesh before flattening"
-        )
-
-    if all(count == 2 for count in edges.values()):
-        raise TopologyError(
-            "Island has no boundary (it wraps around closed, e.g. an "
-            "un-seamed sphere) - add a seam curve to cut it open"
-        )
-
-    # Euler characteristic V - E + F is 1 for a disk with one boundary loop.
-    euler = len(verts) - len(edges) + len(faces)
-    if euler != 1:
-        raise TopologyError(
-            f"Island is not a single disk (Euler characteristic {euler}, "
-            f"expected 1) - it likely has a hole or multiple boundary loops; "
-            f"add another seam curve to split it further"
-        )
 
 
 def island_centroid(bm, face_indices):

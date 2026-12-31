@@ -14,7 +14,7 @@ from ..geometry import curve_display
 from ..geometry.flat_map import FlatMap
 from ..geometry.islands import TopologyError
 from ..properties import suspend_updates
-from . import fur, links, preview, target
+from . import fur, jobs, links, preview, selection, target
 from .links import GRAIN_ARROW_COLLECTION
 
 GRAIN_ARROW_COLOR = (0.1, 0.6, 1.0, 1.0)
@@ -264,6 +264,42 @@ def refresh_grain_after_edit(context, mesh_obj, piece):
     bpy.app.timers.register(_run_pending_grain_fur, first_interval=0.25)
 
 
+def _mirrored(mesh_obj, direction):
+    """direction, in the mesh's local space, seen in its mirror plane."""
+    normal = curve_display.mirror_plane_for(mesh_obj)[1]
+    matrix = mesh_obj.matrix_world.to_3x3()
+    world = matrix @ direction
+    return (matrix.inverted() @ (world - normal * (2.0 * world.dot(normal)))).normalized()
+
+
+def _directions_like(context, mesh_obj, edited, direction):
+    """[(piece, direction)] for every piece that an edit of one piece's grain
+    direction applies to. The others get the same direction, except that with
+    mirroring it's reflected for those on the opposite side."""
+    mirrored = _mirrored(mesh_obj, direction) if selection.mirroring(mesh_obj) else None
+    point, normal, _found, _merge = curve_display.mirror_plane_for(mesh_obj)
+
+    def side(piece):
+        return (mesh_obj.matrix_world @ Vector(piece.sample_point) - point).dot(normal) >= 0.0
+
+    return [
+        (piece, direction if mirrored is None or side(piece) == side(edited) else mirrored)
+        for piece in selection.targets(context, mesh_obj, edited)
+    ]
+
+
+def set_directions(context, mesh_obj, edited, value):
+    """The grain direction field of the panel."""
+    direction = Vector(value)
+    if direction.length < 1e-8:
+        return
+    for piece, own in _directions_like(context, mesh_obj, edited, direction):
+        if piece == edited:
+            piece.grain_direction = value  # exactly what was typed
+        elif piece.has_grain_direction:
+            piece.grain_direction = own
+
+
 def _clear_grain_direction(context, mesh_obj, piece):
     piece.has_grain_direction = False
     piece.grain_direction = (1.0, 0.0, 0.0)
@@ -292,13 +328,9 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
     by where you click - no piece needs to be pre-selected in the piece
     list first. Shows the 3D preview automatically if it isn't already.
 
-    With Mirror Edit (the mirror-icon toggle next to this button) on, and
-    the mesh has a Mirror modifier, the same drag also sets the grain
-    direction on whichever piece sits at the click point's reflection
-    across the mirror plane - found freshly by that geometric lookup each
-    time, not by tracking which pieces are "actually" mirror pairs, so it
-    keeps working correctly even after pieces are added, removed, or
-    renamed."""
+    If that piece is one of several selected ones, they all get the same
+    direction. With Mirror Selection on, the drag is also mirrored onto
+    whichever piece sits at the click point's reflection."""
 
     bl_idname = "seams_to_fur.set_grain_direction"
     bl_label = "Set Grain Direction"
@@ -307,7 +339,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return context.area is not None and context.area.type == "VIEW_3D" and obj is not None and len(obj.seams_to_fur_pieces) > 0
+        return not jobs.busy() and context.area is not None and context.area.type == "VIEW_3D" and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def _build_bvhs(self, context):
         """Builds one BVH over the whole evaluated base mesh, used to track
@@ -397,7 +429,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
             self.has_real_mirror,
             _mirror_merge_threshold,
         ) = curve_display.mirror_plane_for(self.mesh_obj)
-        self.mirror_edit = self.mesh_obj.seams_to_fur_grain_mirror_edit and self.has_real_mirror
+        self.mirror_edit = self.mesh_obj.seams_to_fur_mirror_selection and self.has_real_mirror
 
         self.piece = None
         self.mirror_piece = None
@@ -447,6 +479,28 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
                     self.mirror_piece.has_grain_direction = True
                 fur.refresh_piece_fur_full(context, self.mesh_obj, self.mirror_piece)
 
+    def _apply_to_rest(self, context, direction):
+        """Gives the other selected pieces the direction the drag gave the
+        clicked one. Returns them."""
+        done = [self.piece] + ([self.mirror_piece] if self.mirror_piece is not None else [])
+        surfaces = {piece.uuid: bvh for piece, bvh in self.piece_bvhs if piece is not None}
+        changed = []
+        for piece, own in _directions_like(context, self.mesh_obj, self.piece, direction):
+            if piece in done or piece.uuid not in surfaces:
+                continue
+            anchor, normal, _face, _distance = surfaces[piece.uuid].find_nearest(Vector(piece.sample_point))
+            tangent = _project_tangent(own, normal) if anchor is not None else None
+            if tangent is None:
+                continue  # it points straight out of the surface there
+            with suspend_updates():
+                piece.grain_anchor = tuple(anchor)
+                piece.grain_direction = tuple(tangent)
+                piece.has_grain_direction = True
+            refresh_grain_arrow(context, self.mesh_obj, piece)
+            fur.refresh_piece_fur_full(context, self.mesh_obj, piece)
+            changed.append(piece)
+        return changed
+
     def modal(self, context, event):
         if event.type == "LEFTMOUSE" and event.value == "PRESS":
             hit = self._raycast(context, event)
@@ -488,6 +542,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
                         names = [self.piece.name]
                         if self.mirror_piece is not None:
                             names.append(self.mirror_piece.name)
+                        names += [piece.name for piece in self._apply_to_rest(context, direction)]
                         self.report({"INFO"}, f"Grain direction set for {', '.join(repr(n) for n in names)}")
             context.area.header_text_set(None)
             return {"FINISHED"}
@@ -509,7 +564,7 @@ class SEAMS_TO_FUR_OT_set_grain_direction(Operator):
 
 
 class SEAMS_TO_FUR_OT_reset_grain_direction(Operator):
-    """Clear the active piece's grain direction and remove its arrow(s)"""
+    """Clear the selected pieces' grain direction and remove their arrows"""
 
     bl_idname = "seams_to_fur.reset_grain_direction"
     bl_label = "Reset Grain Direction"
@@ -518,13 +573,14 @@ class SEAMS_TO_FUR_OT_reset_grain_direction(Operator):
     @classmethod
     def poll(cls, context):
         obj = target.resolve_mesh_obj(context)
-        return obj is not None and 0 <= obj.seams_to_fur_active_piece_index < len(obj.seams_to_fur_pieces)
+        return not jobs.busy() and obj is not None and len(obj.seams_to_fur_pieces) > 0
 
     def execute(self, context):
         mesh_obj = target.resolve_mesh_obj(context)
-        piece = mesh_obj.seams_to_fur_pieces[mesh_obj.seams_to_fur_active_piece_index]
-        _clear_grain_direction(context, mesh_obj, piece)
-        self.report({"INFO"}, f"Grain direction reset for '{piece.name}'")
+        pieces = selection.targets(context, mesh_obj)
+        for piece in pieces:
+            _clear_grain_direction(context, mesh_obj, piece)
+        self.report({"INFO"}, f"Grain direction reset for {', '.join(repr(p.name) for p in pieces)}")
         return {"FINISHED"}
 
 

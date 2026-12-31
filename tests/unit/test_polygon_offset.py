@@ -214,3 +214,23 @@ def test_offset_is_roughly_isotropic_on_circle_like_polygon():
     grown = po.offset_polygon(circle, 1.0)
     radii = [math.hypot(x, y) for x, y in grown]
     assert all(abs(r - (radius + 1.0)) < 0.05 for r in radii)
+
+
+def _circle(radius, n=32):
+    return [(radius * math.cos(2 * math.pi * i / n), radius * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+
+@pytest.mark.parametrize("points", [_circle(20.0), _circle(20.0)[::-1]])
+def test_an_allowance_makes_a_hole_smaller(points):
+    assert po.polygon_area(po.offset_hole(points, 5.0)) == pytest.approx(
+        po.polygon_area(_circle(15.0)), rel=0.01
+    )
+    assert po.polygon_area(po.offset_hole(points, -5.0)) == pytest.approx(
+        po.polygon_area(_circle(25.0)), rel=0.01
+    )
+
+
+@pytest.mark.parametrize("allowance", [5.0, 5.5, 8.0, 10.0, 25.0])
+def test_a_hole_smaller_than_its_allowance_is_an_error(allowance):
+    with pytest.raises(po.OffsetError):
+        po.offset_hole(_circle(5.0), allowance)
