@@ -114,6 +114,13 @@ def _subscribe_msgbus(*_args):
     )
 
 
+def _wrapped(context, layout, text):
+    # Labels don't wrap by themselves; a character is about 7 px.
+    characters = int(context.region.width / (7 * context.preferences.system.ui_scale)) - 6
+    for line in textwrap.wrap(text, max(20, characters)):
+        layout.label(text=line)
+
+
 def _draw_preview(layout, obj, signature):
     """One button per way of showing the 3D preview (red if clicking it means
     cutting the mesh again), then show/hide and delete."""
@@ -265,14 +272,16 @@ class SEAMS_TO_FUR_PT_main(Panel):
                 err_box.alert = True
                 col = err_box.column(align=True)
                 col.label(text=f"'{active_piece.name}' failed to flatten:", icon="ERROR")
-                # Labels don't wrap by themselves; a character is about 7 px.
-                characters = int(context.region.width / (7 * context.preferences.system.ui_scale)) - 6
-                for line in textwrap.wrap(active_piece.error_message, max(20, characters)):
-                    col.label(text=line)
+                _wrapped(context, col, active_piece.error_message)
 
         row = layout.row(align=True)
         row.operator("seams_to_fur.flatten_piece", icon="FILE_REFRESH")
         row.operator("seams_to_fur.reset_placement", icon="LOOP_BACK")
+
+        for message, _places in cutting.warnings_of(obj):
+            col = layout.box().column(align=True)
+            col.label(text="Seams may have gaps:", icon="ERROR")
+            _wrapped(context, col, message)
 
         changed = signature not in (None, obj.seams_to_fur_cut_signature)
         if changed and obj.seams_to_fur_pieces:

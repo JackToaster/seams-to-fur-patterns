@@ -176,25 +176,32 @@ def _apply_materials(mesh_obj, mode):
     return missing, failed
 
 
-def _label_failed(mesh_obj, failed):
-    """Puts a marker with the piece's name on each failed piece. Blender can
-    show an object's name by itself, but at its origin, and all the piece
-    objects have the source mesh's."""
+def _label_problems(mesh_obj, failed):
+    """Puts a marker with the piece's name on each failed piece, and one
+    at each place the cut has a warning about. Blender can show an object's name by
+    itself, but at its origin, and all the piece objects have the source
+    mesh's."""
     for label in links.preview_labels(mesh_obj):
         bpy.data.objects.remove(label, do_unlink=True)
-    size = max(mesh_obj.dimensions) * 0.02
+
+    def add(name, spot, piece):
+        label = bpy.data.objects.new(name, None)
+        label.empty_display_type = "SPHERE"
+        label.empty_display_size = max(mesh_obj.dimensions) * 0.02
+        label.show_name = label.show_in_front = True
+        label.location = mesh_obj.matrix_world @ Vector(spot)
+        links.tag(label, mesh_obj, piece)
+        _collection(mesh_obj).objects.link(label)
+
     for obj, piece, _problem_text in failed:
         points = [v.co for v in obj.data.vertices]
         center = sum(points, Vector()) / len(points)
         # The center of a curved piece isn't on it.
         spot = min(points, key=lambda p: (p - center).length_squared)
-        label = bpy.data.objects.new(piece.name if piece is not None else "New piece", None)
-        label.empty_display_type = "SPHERE"
-        label.empty_display_size = size
-        label.show_name = label.show_in_front = True
-        label.location = mesh_obj.matrix_world @ spot
-        links.tag(label, mesh_obj, piece)
-        _collection(mesh_obj).objects.link(label)
+        add(piece.name if piece is not None else "New piece", spot, piece)
+    for _message, places in cutting.warnings_of(mesh_obj):
+        for spot in places:
+            add("Not joined", spot, None)
 
 
 def show_pieces(context, mesh_obj, mode=None, fur_density=None):
@@ -211,6 +218,7 @@ def show_steps(context, mesh_obj, mode=None, fur_density=None, background=False)
         cut = cutting.get_cut(context, mesh_obj)
         if not mesh_obj.seams_to_fur_pieces:
             pieces.sync(mesh_obj, cut)  # nothing to lose yet
+        cutting.remember_warnings(mesh_obj, cut)
         links.ensure_own_identity(mesh_obj)
         reshaped = _build_pieces(context, mesh_obj, cut)
         new = sum(PIECE_UUID_PROP not in obj for obj in links.preview_objects(mesh_obj))
@@ -224,7 +232,8 @@ def show_steps(context, mesh_obj, mode=None, fur_density=None, background=False)
         mesh_obj.seams_to_fur_preview_mode = mode
     mode = mesh_obj.seams_to_fur_preview_mode
     missing, failed = _apply_materials(mesh_obj, mode)
-    _label_failed(mesh_obj, failed)
+    _label_problems(mesh_obj, failed)
+    warnings += [message for message, _places in cutting.warnings_of(mesh_obj)]
     for _obj, piece, reason in failed:
         name = piece.name if piece is not None else "a new piece"
         warnings.append(f"Can't flatten {name}, shown in magenta: {reason}")

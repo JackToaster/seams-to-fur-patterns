@@ -13,6 +13,7 @@ position are left out, so moving an object doesn't change its pattern.
 """
 
 import hashlib
+import json
 import pickle
 import subprocess
 import tempfile
@@ -55,6 +56,7 @@ class Cut:
     seam_runs: dict
     to_local: Matrix  # sized space -> local space
     mirrored: bool  # negative object scale: local faces are wound backwards
+    warnings: tuple = ()  # (message, local-space positions) pairs
 
     def local_geometry(self, island):
         """island's (vertices, faces) as they are on the source mesh."""
@@ -206,6 +208,20 @@ def cut_steps(context, mesh_obj, background):
     raise TopologyError("The mesh or its seams kept changing while they were being cut - try again")
 
 
+def remember_warnings(mesh_obj, cut):
+    """Keeps the cut's warnings with the mesh, since the cut itself only
+    lasts for the session."""
+    text = json.dumps(cut.warnings) if cut.warnings else ""
+    if mesh_obj.seams_to_fur_cut_warnings != text:
+        mesh_obj.seams_to_fur_cut_warnings = text
+
+
+def warnings_of(mesh_obj):
+    """[(message, local-space positions)] from the last cut that was used."""
+    text = mesh_obj.seams_to_fur_cut_warnings
+    return json.loads(text) if text else []
+
+
 def _cached(context, mesh_obj):
     """(cut, signature), cut being None if it has to be made."""
     links.migrate()
@@ -223,6 +239,7 @@ def _store(mesh_obj, signature, job, result):
         result["seam_runs"],
         scale.inverted(),
         scale.determinant() < 0.0,
+        tuple(result["warnings"]),
     )
     return cut
 
@@ -317,6 +334,7 @@ def _job_for(context, mesh_obj):
         "skeletons": skeletons,
         "segment_length": curve_display.segment_length_for(mesh_obj),
         "mirror": mirror,
+        "mm": unit_scale(context) * 1000.0,
     }
     evaluated.to_mesh_clear()
     return job

@@ -347,6 +347,7 @@ def register():
     # cutting.compute_signature of the cut the piece list was last synced
     # to. If it no longer matches, any piece may be outdated.
     bpy.types.Object.seams_to_fur_cut_signature = StringProperty(options={"HIDDEN"})
+    bpy.types.Object.seams_to_fur_cut_warnings = StringProperty(options={"HIDDEN"})
     bpy.types.Object.seams_to_fur_preview_mode = EnumProperty(
         name="Preview Mode",
         items=[("COLOR", "Color", ""), ("DISTORTION", "Distortion", ""), ("FUR", "Fur", "")],
@@ -458,6 +459,7 @@ def unregister():
     del bpy.types.Object.seams_to_fur_thickness_mm
     del bpy.types.Object.seams_to_fur_preview_mode
     del bpy.types.Object.seams_to_fur_cut_signature
+    del bpy.types.Object.seams_to_fur_cut_warnings
     del bpy.types.Object.seams_to_fur_list_index
     del bpy.types.Object.seams_to_fur_active_piece_index
     del bpy.types.Object.seams_to_fur_pieces

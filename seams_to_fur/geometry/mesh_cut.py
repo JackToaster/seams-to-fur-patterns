@@ -358,7 +358,7 @@ def _split_shared_face(v1, v2, clearance):
     return loop.edge
 
 
-def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
+def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None, gaps=None):
     """Cuts bm's faces exactly along points (Vectors in bm's local space,
     already resampled and surface-projected - see geometry.curve_display),
     by walking face-to-face and inserting real vertices/edges exactly
@@ -386,6 +386,9 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
     reuses the exact same vertex both times, rather than each call
     creating its own coincident-but-separate one. Mutated in place; pass
     the same dict back in on the next call.
+
+    gaps, if given, is a list that gets the position of every step that
+    couldn't be cut because nothing connects the surface on its two sides.
     """
     if vertex_cache is None:
         vertex_cache = {}
@@ -493,6 +496,11 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
         vertex_cache[_vertex_key(p)] = new_vert
         return new_vert
 
+    def note_gap(vertex, target, target_on_edge=False):
+        # From one open edge to another, both sides are cut all the way.
+        if gaps is not None and not (vertex.is_boundary and target_on_edge):
+            gaps.append((vertex.co + target) / 2.0)
+
     def mark_seam(v1, v2):
         if v1 is v2:
             return
@@ -505,6 +513,8 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
             split[seam_layer] = 1
             return
         edges = bmesh.ops.connect_vert_pair(bm, verts=[v1, v2])["edges"]
+        if not edges:
+            note_gap(v1, v2.co, v2.is_boundary)
         for edge in edges:
             edge[seam_layer] = 1
 
@@ -637,7 +647,9 @@ def cut_path_into_mesh(bm, points, merge_dist=MERGE_DIST, vertex_cache=None):
                         else _face_containing_point(bm, target)
                     )
                     if fallback_face is None:
-                        break  # genuinely can't progress (e.g. an open mesh boundary) - drop this leg
+                        # genuinely can't progress (e.g. an open mesh boundary) - drop this leg
+                        note_gap(current_vertex, target, target_on_edge=True)
+                        break
                     target_vertex = get_or_insert(fallback_face, target)
                     mark_seam(current_vertex, target_vertex)
                     current_vertex = target_vertex

@@ -199,6 +199,7 @@ def _flatten_prepare(context, mesh_obj, piece_uuids):
     binary_path = bff.find_binary(_addon_dir())
     cut = cutting.get_cut(context, mesh_obj)
     pieces.sync(mesh_obj, cut)
+    cutting.remember_warnings(mesh_obj, cut)
 
     errors = []
     pending = []  # (piece_uuid, piece_name, verts, faces)
@@ -492,6 +493,9 @@ class SEAMS_TO_FUR_OT_flatten_all(jobs.SteppedOperator, Operator):
             if len(errors) >= n_pieces:
                 return {"CANCELLED"}
         self.report({"INFO"}, f"Flattened {n_pieces - len(errors)}/{n_pieces} pieces")
+        # Last, so it's the one that stays in the status bar.
+        for message, _places in cutting.warnings_of(mesh_obj) if mesh_obj is not None else ():
+            self.report({"WARNING"}, f"{message}. The 3D Preview marks where")
         return {"FINISHED"}
 
 

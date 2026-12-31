@@ -28,6 +28,9 @@ put together.
   and notches.
 - **Failed pieces stand out** — a piece that can't be flattened is shown in
   magenta in the 3D Preview, with its name, and the panel says why.
+- **Gaps are pointed out** — if the mirrored halves of the mesh aren't really
+  joined at the center, or a seam can't be cut all the way through, the panel
+  says so and the 3D Preview marks where.
 - **Seam allowance** — a per-piece offset (grow/shrink) generates a
   separate cut-line boundary, live, without touching the reference
   flattened shape.

@@ -170,6 +170,9 @@ a Python `set` of BMesh elements where order can affect the result.
     layer value is inherited by both halves when a later seam splits an edge.
   - `cut_job.py` - all of the above from plain data to plain data, so another
     process can do it.
+    It also finds what could leave pieces connected although a seam runs
+    between them (`Cut.warnings`): mirrored halves with open edges side by
+    side along the center, and steps of a seam that nothing connects.
   - `islands.py` - flood-fill into islands →
     piece-to-piece adjacency (`find_seam_partners`). Islands too small to be
     intentional are folded into a neighbor, and vertices along a dart are

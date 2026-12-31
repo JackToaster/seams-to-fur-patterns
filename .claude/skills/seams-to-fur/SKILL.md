@@ -82,6 +82,10 @@ the background. Called as `bpy.ops.seams_to_fur.flatten_all()` they block until
 done; pass `"INVOKE_DEFAULT"` for the background version, and wait until
 `operators.jobs.busy()` is false.
 
+Pieces that should be separate but aren't: check `operators.cutting.warnings_of(obj)`,
+`[(message, local positions)]` of the last cut. Usually center vertices that are
+further off the mirror plane than the Mirror modifier merges.
+
 ## Scripting a pattern (headless or via MCP)
 
 Canonical, working end-to-end reference: `examples/build_example.py` in the

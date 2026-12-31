@@ -170,7 +170,7 @@ def preview_object(mesh_obj, piece):
 
 
 def preview_labels(mesh_obj):
-    """The markers that name the pieces that can't be flattened."""
+    """The markers on pieces that can't be flattened, and on gaps in seams."""
     coll = get_collection(PREVIEW_COLLECTION_PREFIX, mesh_obj)
     if coll is None:
         return []

@@ -13,6 +13,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
+import bmesh
 import bpy
 from mathutils import Vector
 
@@ -1302,6 +1303,63 @@ def test_tubes_not_selectable():
     tube.select_set(True)
     links.migrate()
     assert tube.hide_select and not tube.select_get()
+
+
+@test("mirrored halves that aren't welded at the center are reported and marked, and only those")
+def test_unwelded_center_warning():
+    from bl_ext.user_default.seams_to_fur.operators import cutting, links
+
+    def half_grid(offset, merge=True):
+        """A mirrored grid with an opening at both ends of its center line,
+        whose middle center vertices are offset from it."""
+        mesh_obj = _grid()
+        bm = bmesh.new()
+        bm.from_mesh(mesh_obj.data)
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.co.x < -1e-5], context="VERTS")
+        for v in bm.verts:
+            if abs(v.co.x) < 1e-5:
+                v.co.x = offset if abs(v.co.y) < 0.12 else 0.0
+        bm.to_mesh(mesh_obj.data)
+        bm.free()
+        mirror = mesh_obj.modifiers.new("Mirror", "MIRROR")
+        mirror.merge_threshold = 0.0001
+        mirror.use_mirror_merge = merge
+        _seam(mesh_obj, 0.1)
+        _flatten_all(mesh_obj)
+        return mesh_obj
+
+    for offset, merge in ((0.0, True), (0.00004, True), (0.0004, False)):
+        assert cutting.warnings_of(half_grid(offset, merge)) == [], (offset, merge)
+
+    for offset in (0.0004, -0.0004):  # a slit, or overlapping
+        mesh_obj = half_grid(offset)
+        warnings = cutting.warnings_of(mesh_obj)
+        assert len(warnings) == 1 and "0.8 mm" in warnings[0][0], warnings
+        assert len(warnings[0][1]) == 1 and abs(warnings[0][1][0][1]) < 0.12, warnings
+        assert bpy.ops.seams_to_fur.show_preview(mode="COLOR") == {"FINISHED"}
+        assert [label.name.split(".")[0] for label in links.preview_labels(mesh_obj)] == ["Not joined"]
+        for v in mesh_obj.data.vertices:
+            if abs(v.co.x) < 0.001:
+                v.co.x = 0.0
+        mesh_obj.data.update()
+        _flatten_all(mesh_obj)
+        assert cutting.warnings_of(mesh_obj) == [] and links.preview_labels(mesh_obj) == []
+
+
+@test("a seam step that can't be connected is reported, but not one between two open edges")
+def test_seam_gap_warning():
+    from bl_ext.user_default.seams_to_fur.geometry import mesh_cut
+
+    bm = bmesh.new()
+    # Two overlapping sheets that share nothing.
+    for x0, x1 in ((-1.0, 0.05), (-0.05, 1.0)):
+        bm.faces.new([bm.verts.new((x, y, 0)) for x, y in ((x0, -1), (x1, -1), (x1, 1), (x0, 1))])
+    bm.normal_update()
+    bm.verts.ensure_lookup_table()
+    gaps = []
+    mesh_cut.cut_path_into_mesh(bm, [Vector((-0.5, 0, 0)), Vector((0.5, 0.1, 0))], gaps=gaps)
+    bm.free()
+    assert len(gaps) == 1 and -0.5 < gaps[0].x < 0.6, gaps
 
 
 def run_all():
